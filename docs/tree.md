@@ -1,6 +1,6 @@
 # whois-mcp-server - Directory Structure
 
-Generated on: 2026-11-11 09:18:35
+Generated on: 2026-12-25 23:43:32
 
 ```text
 whois-mcp-server/
@@ -153,6 +153,7 @@ whois-mcp-server/
 │   │       └── definitions/
 │   │           ├── _fqdn.ts
 │   │           ├── _literal.ts
+│   │           ├── _query-sources.ts
 │   │           ├── whois-check-availability.tool.ts
 │   │           ├── whois-get-dns.tool.ts
 │   │           ├── whois-get-dossier.tool.ts
@@ -164,6 +165,8 @@ whois-mcp-server/
 │   │   │   ├── doh-service.ts
 │   │   │   └── types.ts
 │   │   ├── rdap/
+│   │   │   ├── query-coverage.ts
+│   │   │   ├── rdap-entities.ts
 │   │   │   ├── rdap-service.ts
 │   │   │   └── types.ts
 │   │   └── routing/
@@ -196,6 +199,7 @@ whois-mcp-server/
 │   │   ├── primary-domain-contracts.test.ts
 │   │   ├── provider-rendering.test.ts
 │   │   ├── rdap-captures.test.ts
+│   │   ├── rdap-evidence.test.ts
 │   │   ├── routing-contracts.test.ts
 │   │   ├── whois-check-availability.tool.test.ts
 │   │   ├── whois-get-dns.tool.test.ts
@@ -227,6 +231,7 @@ whois-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.1](changelog/0.3.x/0.3.1.md) — 2026-12-25
+
+DNS answers now identify their owners and resolver evidence. RDAP lookups distinguish registrar contacts from registrant details and show how much of a prefix the returned allocation covers.
+
 ## [0.3.0](changelog/0.3.x/0.3.0.md) — 2026-11-11
 
 Accept internationalized domain names, attribute dossier registration to its exact or parent domain, and expose more DNS and network registration evidence.
