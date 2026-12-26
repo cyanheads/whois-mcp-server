@@ -6,12 +6,12 @@
 
 | Name | Description | Key Inputs | Annotations |
 |:-----|:------------|:-----------|:------------|
-| `whois_lookup_domain` | Registry registration record; nullable DNSSEC/privacy evidence and public registrant org. Optional registrar contact detail remains nested without overriding registry authority. No coverage throws `rdap_no_coverage`; a missing registry object throws `domain_not_found`. | `domain: string` (hostname grammar), `include_registrar: boolean = false` | `readOnlyHint: true, idempotentHint: true, openWorldHint: true` |
+| `whois_lookup_domain` | Registry registration record with sponsoring registrar abuse contacts, nullable DNSSEC and privacy evidence, and public registrant organization. Optional registrant details from the registrar stay nested. No coverage raises `rdap_no_coverage` and a missing registry object raises `domain_not_found`. | `domain: string` (hostname grammar), `include_registrar: boolean = false` | `readOnlyHint: true, idempotentHint: true, openWorldHint: true` |
 | `whois_check_availability` | Registry record status: registered/false, not_found/null, or unknown/null for absent coverage. No registration eligibility guarantee. Known ICANN subdomains are rejected with a parent hint; private suffixes are excluded from registration-boundary recognition. | `domain: string` (hostname grammar) | `readOnlyHint: true, idempotentHint: true, openWorldHint: true` |
 | `whois_get_dns` | DNS records with TTLs and ordered query provenance. NOERROR/NODATA and NXDOMAIN are data; failure codes and truncated replies are errors after fallback. Literal provider record data. | `domain: string` (Unicode or ASCII DNS owner, underscores and one root dot), nonempty `types[]` (default A/AAAA/MX/TXT/NS) | `readOnlyHint: true, idempotentHint: true, openWorldHint: true` |
 | `whois_lookup_ip` | Look up an IP/CIDR base address via RIR RDAP. Returns netblock, org, country, CIDRs, abuse contact, and best-effort PTR. Optional RIS prefix/origin observations remain separate from ownership. Explicit excluded ranges return `private_range`; other special-use addresses remain eligible for RDAP. IPv4-mapped IPv6 uses embedded IPv4 for lookup and PTR. | `ip: string` (complete IPv4/IPv6; optional decimal CIDR prefix within 0–32/0–128; no whitespace, zone IDs, or brackets), `include_routing: boolean = false` | `readOnlyHint: true, idempotentHint: true, openWorldHint: true` |
 | `whois_lookup_asn` | Resolve an ASN to organization, abuse contact, object registration/change timestamps, country, and RIR. Validate the whole trimmed decimal token in 1–4294967295 before lookup. | `asn: string` (optional case-insensitive `AS` prefix, whitespace after `AS`, and leading `+`; no whitespace inside digits or after `+`) | `readOnlyHint: true, idempotentHint: true, openWorldHint: true` |
-| `whois_get_dossier` | One-call domain triage: registration + DNS (A, MX, NS, TXT) in parallel, normalized into a single record with factual signals — domain age in days, privacy-redacted flag, registrar name, NS provider inferred from NS records, mail provider inferred from MX. No synthesized scores. Partial results surfaced when one leg fails (registration or DNS marked with `source_error`); both-legs-fail throws `ServiceUnavailable`. | `domain: string` (valid FQDN) | `readOnlyHint: true, idempotentHint: true, openWorldHint: true` |
+| `whois_get_dossier` | Parallel registration and DNS lookups. Returns registration subject, registrar abuse contacts, age, privacy, CNAME hops, answer owners, resolver evidence and first-record NS/MX provider hints. A failed source leaves partial results. Two operational failures raise `ServiceUnavailable`. | `domain: string` (valid FQDN) | `readOnlyHint: true, idempotentHint: true, openWorldHint: true` |
 
 ### Resources
 
@@ -118,7 +118,7 @@ RDAP 404 is record-status data (`registration_status: not_found`, `available: nu
 | reason | code | when |
 |:-------|:-----|:-----|
 | `invalid_arguments` | `InvalidParams` | Invalid DNS owner syntax or IDNA identity, normalized label/name length, or empty type list |
-| `dns_response_failed` | `ServiceUnavailable` | Failure RCODE or TC after retries/fallback; carries type, resolver, status, truncation and recovery |
+| `dns_response_failed` | `ServiceUnavailable` | DNS failure, truncation or malformed reply after applicable retries and fallback. Includes type, resolver, recovery and any `extended_errors`. Report status and truncation only when established. |
 
 Note: NXDOMAIN (`Status: 3`) is **not** an error — returned as `nxdomain: true` in the result.
 
@@ -147,7 +147,7 @@ Note: NXDOMAIN (`Status: 3`) is **not** an error — returned as `nxdomain: true
 | `invalid_arguments` | `InvalidParams` | Input does not match serialized registration-name syntax |
 | `both_legs_failed` | `ServiceUnavailable` | Both RDAP and DoH legs failed — no data returned |
 
-Note: single-leg failures are partial results (`source_error` on the failed leg), not thrown errors.
+One failed lookup leaves a partial dossier with `rdap_source_error` or `dns_source_error`. If both fail, the error carries both diagnoses and preserves non-retryable DNS recovery guidance.
 
 ---
 
@@ -205,7 +205,11 @@ Validate primary domain objects before making record-presence claims: reject non
 
 Registrant organization comes from jCard `org`, not personal `fn`. Preserve public org alongside explicit contact redaction, and omit placeholders. Privacy is `true` only with registrant-scoped redaction entries, remarks or known exact placeholders; otherwise it is unknown. DNSSEC preserves only explicit `secureDNS.delegationSigned`; missing fields, no coverage and failed legs stay null rather than implying false.
 
-### Optional registrar authority
+### Registrar and registrant evidence
+
+`registrar_abuse_email` and `registrar_abuse_phone` come from abuse contacts under the selected registrar in the registry record. Selecting the first usable value of each kind independently handles partial cards without borrowing an unrelated contact. The domain lookup and dossier expose these fields without a referral. In a dossier, the registration can belong to the parent.
+
+Only a matching registrar referral can supply `registrar_detail.registrant_country` and `registrar_detail.registrant_region`. The country comes from the jCard address `cc` parameter and the region from the address component. Missing or redacted values stay absent independently.
 
 `include_registrar` defaults false to preserve the registry-only latency and dependency path. When enabled, follow one related RDAP link with no referral retries or recursion, at most five destination-checked redirects, and a total `RDAP_TIMEOUT_MS` deadline. The initial URL must be HTTPS without credentials; literal, mapped and DNS-resolved non-global targets are rejected. These checks are best-effort against DNS rebinding, not pinned-connection isolation. Matching-domain contact evidence stays in `registrar_detail`; registry dates, status, nameservers and DNSSEC are never merged with it. Failed optional detail retains the primary record, while caller cancellation propagates.
 
@@ -213,7 +217,13 @@ Registrant organization comes from jCard `org`, not personal `fn`. Preserve publ
 
 Preserve every provider CIDR in order; `cidr` is populated only for one component so it never misrepresents part of an allocation as the whole. Missing extensions produce no invented prefix.
 
-Only untruncated NOERROR and NXDOMAIN replies are consumable DNS data. A resolver failure can use the fallback, but CAA never repeats the same fallback resolver. TXT values use fences longer than any embedded backtick run, retaining whitespace, duplicates and empty values. Fences preserve presentation, not a prompt-injection boundary.
+`query_sources` in DNS and dossier results identifies the resolver that answered each query. Its `dnssec_validated` mirrors AD (`true` for an authentication assertion, `false` for no assertion, `null` when unavailable). This is independent of registry `dnssec_signed`. Untruncated SERVFAIL with EDE 6–12 skips retries on that resolver. Fallback remains available. Preserve failed attempts’ resolver, code and text in `extended_errors` on recovery or DNS failure. PTR reports recovered diagnostics in `ptr_extended_errors`.
+
+A failed type still fails the entire DNS lookup. Among failed types, prefer the first in request order with explicit DNSSEC validation evidence. Otherwise report the first failure in request order. This keeps a faster generic failure from masking a validation problem. Caller cancellation takes precedence. A malformed reply may trigger fallback, but the same resolver gets no retry for a parsing failure.
+
+Only untruncated NOERROR and NXDOMAIN replies supply DNS data. CAA goes directly to NextDNS. TXT values use fences longer than any embedded backtick run to retain whitespace, duplicates and empty values. Fences are a presentation convention, with no security guarantee.
+
+Merge equal CNAME owner and target pairs across queries using DNS case and root-dot equivalence. Keep the first spelling in request order and the lowest TTL for each occurrence. This preserves repeated answers within one reply. A dossier carries the observed hops as `aliases` and pairs each A, MX, NS and TXT value with the corresponding `record_owners` entry. The first NS and MX owners determine who the provider hints describe. A single canonical target would lose attribution when replies diverge.
 
 NXDOMAIN refers to the terminal name when aliases precede it; preserve supported answer records and resolver attribution. PTR still stops at NXDOMAIN without following those aliases. Dossier MX normalization preserves the null exchange `0 .` and labels its explicit no-mail meaning independently of unknown/absent MX evidence; it assigns no provider.
 
@@ -233,7 +243,7 @@ ASN and IP/CIDR patterns are conservative and impose no arbitrary length ceiling
 
 The server excludes exactly IPv4 `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`, `255.0.0.0/8`, and IPv6 `::1/128`, `fc00::/7`, `fe80::/10`, by numeric address. IPv4-mapped IPv6 follows the embedded IPv4 policy. These exclusions preserve the server's lookup policy; they do not imply that registries lack reservation records. TEST-NET, multicast, documentation IPv6, `::`, and `::10` remain eligible, with outcomes determined by bootstrap coverage and registry responses.
 
-CIDR queries look up the supplied base address, without masking it to a network boundary. The output `ip` preserves the query. Parsing and policy precede every network call.
+CIDR queries look up the supplied address without masking it. The output `ip` preserves the query. Parsing and policy precede every network call. Mask host bits only for comparing the entire prefix against inclusive RDAP bounds. Return `covers_query` with ordered `uncovered_ranges` when coverage is partial or disjoint. Incomparable bounds give null. Bare addresses omit coverage. For mapped IPv6, compare IPv4 bounds in mapped space so even a prefix shorter than /96 retains its full extent.
 
 ### WHOIS-43 (port 43) — deferred
 

@@ -7,13 +7,13 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.3.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/whois-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/whois-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/whois-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.3.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/whois-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/whois-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/whois-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
 <div align="center">
 
-[![Install in Claude Desktop](https://img.shields.io/badge/Install_in-Claude_Desktop-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://github.com/cyanheads/whois-mcp-server/releases/latest/download/whois-mcp-server.mcpb) [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/en/install-mcp?name=whois-mcp-server&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBjeWFuaGVhZHMvd2hvaXMtbWNwLXNlcnZlciJdfQ==) [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=for-the-badge&logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22whois-mcp-server%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40cyanheads%2Fwhois-mcp-server%22%5D%7D)
+[![Install in Claude Desktop](https://img.shields.io/badge/Install_in-Claude_Desktop-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://github.com/cyanheads/whois-mcp-server/releases/latest/download/whois-mcp-server.mcpb) [![Install in Codex](https://img.shields.io/badge/Install_in-Codex-000000?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyByb2xlPSJpbWciIHZpZXdCb3g9IjAgMCAyNCAyNCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48dGl0bGU%2BT3BlbkFJPC90aXRsZT48cGF0aCBmaWxsPSJ3aGl0ZSIgZD0iTTIyLjI4MTkgOS44MjExYTUuOTg0NyA1Ljk4NDcgMCAwIDAtLjUxNTctNC45MTA4IDYuMDQ2MiA2LjA0NjIgMCAwIDAtNi41MDk4LTIuOUE2LjA2NTEgNi4wNjUxIDAgMCAwIDQuOTgwNyA0LjE4MThhNS45ODQ3IDUuOTg0NyAwIDAgMC0zLjk5NzcgMi45IDYuMDQ2MiA2LjA0NjIgMCAwIDAgLjc0MjcgNy4wOTY2IDUuOTggNS45OCAwIDAgMCAuNTExIDQuOTEwNyA2LjA1MSA2LjA1MSAwIDAgMCA2LjUxNDYgMi45MDAxQTUuOTg0NyA1Ljk4NDcgMCAwIDAgMTMuMjU5OSAyNGE2LjA1NTcgNi4wNTU3IDAgMCAwIDUuNzcxOC00LjIwNTggNS45ODk0IDUuOTg5NCAwIDAgMCAzLjk5NzctMi45MDAxIDYuMDU1NyA2LjA1NTcgMCAwIDAtLjc0NzUtNy4wNzI5em0tOS4wMjIgMTIuNjA4MWE0LjQ3NTUgNC40NzU1IDAgMCAxLTIuODc2NC0xLjA0MDhsLjE0MTktLjA4MDQgNC43NzgzLTIuNzU4MmEuNzk0OC43OTQ4IDAgMCAwIC4zOTI3LS42ODEzdi02LjczNjlsMi4wMiAxLjE2ODZhLjA3MS4wNzEgMCAwIDEgLjAzOC4wNTJ2NS41ODI2YTQuNTA0IDQuNTA0IDAgMCAxLTQuNDk0NSA0LjQ5NDR6bS05LjY2MDctNC4xMjU0YTQuNDcwOCA0LjQ3MDggMCAwIDEtLjUzNDYtMy4wMTM3bC4xNDIuMDg1MiA0Ljc4MyAyLjc1ODJhLjc3MTIuNzcxMiAwIDAgMCAuNzgwNiAwbDUuODQyOC0zLjM2ODV2Mi4zMzI0YS4wODA0LjA4MDQgMCAwIDEtLjAzMzIuMDYxNUw5Ljc0IDE5Ljk1MDJhNC40OTkyIDQuNDk5MiAwIDAgMS02LjE0MDgtMS42NDY0ek0yLjM0MDggNy44OTU2YTQuNDg1IDQuNDg1IDAgMCAxIDIuMzY1NS0xLjk3MjhWMTEuNmEuNzY2NC43NjY0IDAgMCAwIC4zODc5LjY3NjVsNS44MTQ0IDMuMzU0My0yLjAyMDEgMS4xNjg1YS4wNzU3LjA3NTcgMCAwIDEtLjA3MSAwbC00LjgzMDMtMi43ODY1QTQuNTA0IDQuNTA0IDAgMCAxIDIuMzQwOCA3Ljg3MnptMTYuNTk2MyAzLjg1NThMMTMuMTAzOCA4LjM2NCAxNS4xMTkyIDcuMmEuMDc1Ny4wNzU3IDAgMCAxIC4wNzEgMGw0LjgzMDMgMi43OTEzYTQuNDk0NCA0LjQ5NDQgMCAwIDEtLjY3NjUgOC4xMDQydi01LjY3NzJhLjc5Ljc5IDAgMCAwLS40MDctLjY2N3ptMi4wMTA3LTMuMDIzMWwtLjE0Mi0uMDg1Mi00Ljc3MzUtMi43ODE4YS43NzU5Ljc3NTkgMCAwIDAtLjc4NTQgMEw5LjQwOSA5LjIyOTdWNi44OTc0YS4wNjYyLjA2NjIgMCAwIDEgLjAyODQtLjA2MTVsNC44MzAzLTIuNzg2NmE0LjQ5OTIgNC40OTkyIDAgMCAxIDYuNjgwMiA0LjY2ek04LjMwNjUgMTIuODYzbC0yLjAyLTEuMTYzOGEuMDgwNC4wODA0IDAgMCAxLS4wMzgtLjA1NjdWNi4wNzQyYTQuNDk5MiA0LjQ5OTIgMCAwIDEgNy4zNzU3LTMuNDUzN2wtLjE0Mi4wODA1TDguNzA0IDUuNDU5YS43OTQ4Ljc5NDggMCAwIDAtLjM5MjcuNjgxM3ptMS4wOTc2LTIuMzY1NGwyLjYwMi0xLjQ5OTggMi42MDY5IDEuNDk5OHYyLjk5OTRsLTIuNTk3NCAxLjQ5OTctMi42MDY3LTEuNDk5N1oiLz48L3N2Zz4%3D)](https://developers.openai.com/codex/mcp) [![Install in GitHub Copilot](https://img.shields.io/badge/Install_in-GitHub_Copilot-000000?style=for-the-badge&logo=githubcopilot&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22whois-mcp-server%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40cyanheads%2Fwhois-mcp-server%22%5D%7D)
 
 [![Framework](https://img.shields.io/badge/Built%20on-@cyanheads/mcp--ts--core-67E8F9?style=flat-square)](https://www.npmjs.com/package/@cyanheads/mcp-ts-core)
 
@@ -47,7 +47,8 @@ The [whois-guide](./skills/whois-guide/SKILL.md) covers hostname investigations 
 - Takes a Unicode or ASCII fully qualified domain name. Returns the ASCII `domain` and, for an IDN, `unicode_domain` as decoded display text.
 - Returns registrar, dates, nameservers, EPP status, DNSSEC, and `registrant_redacted`; DNSSEC and privacy stay `null` when the registry gives no evidence. Fails with `rdap_no_coverage`, `domain_not_found`, or `rdap_invalid_domain_response` (the response doesn't match the queried domain).
 - An exact registry miss can name a registrable parent to query next. Missing RDAP coverage points to DNS evidence, which cannot establish registration status.
-- `include_registrar: true` follows one registrar RDAP referral and adds `registrar_detail` (`found`, `no_referral`, or `failed`, plus source URL). Off by default; limited by `RDAP_TIMEOUT_MS`, and a failure keeps the registry result.
+- The registry may publish `registrar_abuse_email` and `registrar_abuse_phone` for the sponsoring registrar. These require no referral.
+- `include_registrar: true` follows one registrar RDAP referral. `registrar_detail` reports `found`, `no_referral` or `failed`. A matching record can supply registrant organization, redaction evidence, `registrant_country` and `registrant_region`. This opt-in request uses `RDAP_TIMEOUT_MS`. Failure leaves registry data intact.
 
 ---
 
@@ -63,15 +64,17 @@ The [whois-guide](./skills/whois-guide/SKILL.md) covers hostname investigations 
 
 - Takes a Unicode or ASCII DNS name, including underscore owners and one terminal root dot. The ASCII lookup name is limited to 253 characters with 1–63-character labels; IDNs also return decoded `unicode_domain`.
 - Optional `types`: A, AAAA, MX, TXT, NS, CNAME, SOA, CAA, PTR, SRV, DS, DNSKEY, TLSA, HTTPS; defaults to A, AAAA, MX, TXT, NS. Record data retains the resolver's literal presentation.
-- Returns records with TTLs and `query_sources: [{type, source}]`, including empty answers and NXDOMAIN. Legacy `source` is `cloudflare` if any query got a successful Cloudflare response, otherwise `nextdns`.
-- Resolver failure codes and truncated responses return errors after retries and fallback. CAA queries go to NextDNS.
+- Matching CNAME hops across query types appear once with the lowest observed TTL. Duplicates within a single reply remain. An NXDOMAIN can follow a valid alias chain.
+- `query_sources` identifies the answering resolver per type, including empty answers and NXDOMAIN. `dnssec_validated` mirrors its AD bit. `true` means the resolver authenticated the answer, `false` makes no such assertion and `null` means the bit was unavailable. Aggregate `source` is `cloudflare` if any query used its answer, otherwise `nextdns`.
+- CAA goes directly to NextDNS. Other types try Cloudflare first. A DNSSEC failure (untruncated SERVFAIL with EDE 6–12) skips retries on that resolver. Look for `extended_errors` on a recovered query or in `dns_response_failed` details. A failed type fails the lookup. Query types separately to diagnose multiple failures, and compare DS and DNSKEY with the registry’s `dnssec_signed`.
 
 ---
 
 ### `whois_lookup_ip` <sub>tool</sub>
 
-- Takes an IPv4/IPv6 address with an optional CIDR prefix (0–32 / 0–128). Echoes the original `ip`.
-- Returns org, country, abuse contact, provider CIDRs in `cidrs` (`cidr` only when there is exactly one), and a best-effort reverse DNS lookup: `ptr_status: found | not_found | failed`, with `ptr_source_error` on failure while the RDAP data is kept.
+- Takes IPv4 or IPv6 with an optional prefix (0–32 or 0–128) and echoes `ip`. The supplied address selects the registration, PTR and routing lookup.
+- For CIDRs, `covers_query` compares the entire prefix with the returned registration. When false, `uncovered_ranges` lists each gap with inclusive endpoints. A null value means the bounds could not be compared. Bare addresses omit these fields.
+- Returns org, country, abuse contact and provider `cidrs` (`cidr` only for a single component). Reverse DNS returns `ptr_status` of `found`, `not_found` or `failed`. `ptr_source_error` explains failure and `ptr_extended_errors` preserves resolver diagnostics on recovery. RDAP data remains available.
 - Optional `registration_date` and `last_changed` preserve the queried object's RDAP timestamps. RIPE maintainer handles are excluded from `org_name`; missing organization evidence stays omitted.
 - `include_routing: true` adds `routing` (`found | not_found | failed`) with the RIS-observed prefix and `origin_asns`, from [RIPEstat Network Info](https://stat.ripe.net/docs/data-api/api-endpoints/network-info). Off by default; a routing failure keeps the RDAP and PTR results.
 - Fails with `invalid_ip`, `ip_not_found`, `ip_no_rdap_route` (no RIR covers the address; not retryable), or `private_range` for `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`, `255.0.0.0/8`, `::1/128`, `fc00::/7`, and `fe80::/10`.
@@ -88,9 +91,9 @@ The [whois-guide](./skills/whois-guide/SKILL.md) covers hostname investigations 
 ### `whois_get_dossier` <sub>tool</sub>
 
 - Takes a Unicode or ASCII hostname and runs registration and A/MX/NS/TXT lookups in parallel. After an exact registry 404, it can try the ICANN registrable parent and identify it as `registration_domain`; DNS stays on the supplied hostname.
-- Returns registration, DNS, domain age, privacy status, and inferred NS/MX providers. A failed lookup leaves the other's data in place and sets `rdap_source_error` or `dns_source_error`; `both_legs_failed` means neither succeeded.
-- NS/MX provider inference uses the first record. Unknown-provider labels come from the registrable hostname, including multi-label suffixes such as `co.uk`.
-- A null MX (`0 .`) means the domain accepts no mail.
+- The registration subject supplies the registrar, any `registrar_abuse_email` and `registrar_abuse_phone`, domain age and privacy evidence. A failed lookup sets `rdap_source_error` or `dns_source_error` and preserves the other result. `both_legs_failed` means neither succeeded.
+- Follow CNAME hops in `aliases`. Match each answer by index to its owner in `record_owners`. For example, `record_owners.MX[0]` owns `mx_records[0]`. `query_sources` carries the same resolver evidence as `whois_get_dns`.
+- NS and MX provider hints belong to the first answer owner of each type. Unrecognized targets use the registrable label, including under suffixes such as `co.uk`. A null MX (`0 .`) means its owner accepts no mail.
 
 ---
 
@@ -109,7 +112,7 @@ Agent-friendly output:
 
 - Coverage signaled two ways — `rdap_coverage: false` returned as data by `whois_check_availability` and `whois_get_dossier`, while `whois_lookup_domain` throws `rdap_no_coverage` for the same case
 - Privacy redaction is `true` when the registry shows it and `null` when there's no evidence
-- Partial failure model — `whois_get_dossier` marks a failed lookup with a `source_error` field and continues; only both failing is an error
+- Partial dossiers name the failed source in `rdap_source_error` or `dns_source_error` and retain the other result.
 - Factual signals, not scores — `age_days`, `privacy_redacted`, `ns_provider`, `mx_provider` are real data, not synthesized risk scores
 
 ---
@@ -226,10 +229,17 @@ cp .env.example .env
 | `MCP_AUTH_MODE` | Auth mode: `none`, `jwt`, or `oauth`. | `none` |
 | `MCP_LOG_LEVEL` | Log level (RFC 5424). | `info` |
 | `OTEL_ENABLED` | Enable [OpenTelemetry instrumentation](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |
+| `MCP_USAGE_REPORTING` | Opt in with `true` to share aggregate call counts, failure types and latency with the server’s author. Excludes arguments, results and error messages. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
+
+The default log directory and relative `LOGS_DIR` paths resolve from the installed server package. Set an absolute `LOGS_DIR` to log elsewhere.
 
 See [`.env.example`](./.env.example) for the full list of optional overrides.
 
-The default log directory and relative `LOGS_DIR` paths resolve from the installed server package. Set an absolute `LOGS_DIR` to log elsewhere.
+### Usage reports
+
+Usage reports are **off by default**. Set `MCP_USAGE_REPORTING=true` to opt in. The values `1`, `yes`, `on`, `y` and `enabled` also opt in, regardless of case. A nonblank `DO_NOT_TRACK` disables reports unless its value is `0`, `false`, `no` or `off`.
+
+When enabled, the server sends a summary to `https://telemetry.cyanheads.com/v1/reports` daily and at shutdown. It includes tool-call counts, failure types, latency, server and runtime versions, OS and CPU architecture. A keyed hash of a random ID identifies the installation. Reports exclude argument values, results, error messages, environment values and hostnames. Set `MCP_USAGE_REPORTING_ENDPOINT` to use your own receiver. [Full report format](https://github.com/cyanheads/mcp-ts-core/blob/main/framework-skills/api-telemetry/SKILL.md#usage-reports).
 
 ---
 
