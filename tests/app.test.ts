@@ -9,7 +9,7 @@ import { createApp } from '@cyanheads/mcp-ts-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { appOptions } from '@/app.js';
 
-describe('session posture', () => {
+describe('server startup', () => {
   let handle: ServerHandle | undefined;
 
   beforeEach(() => {
@@ -19,12 +19,36 @@ describe('session posture', () => {
     vi.stubEnv('MCP_HTTP_PORT', '0');
     vi.stubEnv('MCP_HTTP_HOST', '127.0.0.1');
     vi.stubEnv('MCP_LOG_LEVEL', 'error');
+    vi.stubEnv('MCP_USAGE_REPORTING', undefined);
+    vi.stubEnv('MCP_USAGE_REPORTING_ENDPOINT', undefined);
+    vi.stubEnv('DO_NOT_TRACK', undefined);
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected network request')));
   });
 
   afterEach(async () => {
     await handle?.shutdown('test');
     handle = undefined;
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    [undefined, undefined, false],
+    ['false', undefined, false],
+    ['true', '1', false],
+    ['true', 'off', true],
+    ['true', undefined, true],
+  ] as const)('usage reporting with opt-in %s and DO_NOT_TRACK %s', async (optIn, dnt, enabled) => {
+    vi.stubEnv('MCP_USAGE_REPORTING', optIn);
+    vi.stubEnv('DO_NOT_TRACK', dnt);
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    handle = await createApp(appOptions);
+    const notices = stderr.mock.calls
+      .map(([line]) => String(line))
+      .filter((line) => line.includes('Usage reporting is on'));
+    expect(notices).toHaveLength(enabled ? 1 : 0);
+    if (enabled) expect(notices[0]).toContain('https://telemetry.cyanheads.com/v1/reports');
   });
 
   it('resolves to stateless when the environment sets nothing', async () => {

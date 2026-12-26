@@ -19,6 +19,7 @@ import { initRoutingService } from './services/routing/routing-service.js';
 export const appOptions = {
   name: 'whois-mcp-server',
   title: 'whois-mcp-server',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   /**
    * No per-session state, and no handler calls `ctx.requestInput` — the session
    * store and the per-session `McpServer` allocation are pure overhead, and the
@@ -39,7 +40,7 @@ export const appOptions = {
   prompts: [],
   skills: 'skills',
   instructions:
-    'Keyless RDAP and DNS-over-HTTPS lookups. Use whois_lookup_domain for an exact registry record or whois_get_dossier for combined registration and DNS triage. A dossier can attribute registration to a parent while DNS stays on the queried name. RDAP record absence does not establish eligibility, and missing coverage, failed sources, or absent DNSSEC and privacy evidence leave those findings unknown. For routing, opt in on whois_lookup_ip and pass returned origin ASNs to whois_lookup_asn. Attribute RIS observations separately from registry allocation.',
+    'Keyless RDAP and DNS-over-HTTPS lookups. Use whois_lookup_domain for an exact registry record or whois_get_dossier for registration and DNS together. A dossier may use a parent for registration. DNS queries use the supplied name, but answers and provider hints can belong to alias targets. Check record_owners. RDAP record absence does not establish eligibility. Missing coverage, failed sources, and absent DNSSEC or privacy evidence leave those findings unknown. For routing, opt in on whois_lookup_ip and pass returned origin ASNs to whois_lookup_asn. Attribute RIS observations separately from registry allocation.',
   setup(core) {
     getServerConfig();
     initRdapService(core.config, core.storage);
