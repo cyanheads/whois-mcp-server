@@ -10,6 +10,7 @@ import { getRdapService, ipv4ToPtr, ipv6ToPtr, validateIp } from '@/services/rda
 import { getRoutingService } from '@/services/routing/routing-service.js';
 import { IP_PATTERN } from './_fqdn.js';
 import { literal } from './_literal.js';
+import { extendedErrorsSchema, formatExtendedErrors } from './_query-sources.js';
 
 export const whoisLookupIp = tool('whois_lookup_ip', {
   title: 'IP Address / Network Lookup',
@@ -17,7 +18,7 @@ export const whoisLookupIp = tool('whois_lookup_ip', {
     'Look up an IP address or CIDR block via RIR RDAP (ARIN, RIPE, APNIC, LACNIC, AFRINIC — auto-routed ' +
     'via IANA bootstrap). Returns netblock, org, country, all provider CIDRs, abuse contact email, object registration and change dates, and reverse DNS (PTR) ' +
     'via DoH. PTR status distinguishes found, not_found, and failed with ptr_source_error. Alias traversal is limited ' +
-    'to five transitions under one DNS deadline. The base address is queried for CIDR input. ' +
+    'to five transitions under one DNS deadline. CIDR input queries the supplied address. Check covers_query before attributing the entire block to the returned registration. ' +
     'The server excludes IPv4 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.168/16, 255/8 ' +
     'and IPv6 ::1/128, fc00::/7, fe80::/10. Other special-use addresses remain eligible for lookup. ' +
     'include_routing optionally adds RIPEstat RIS-observed prefix and all origin ASNs for whois_lookup_asn; ' +
@@ -81,6 +82,28 @@ export const whoisLookupIp = tool('whois_lookup_ip', {
     handle: z.string().optional().describe('RIR handle / object identifier.'),
     start_address: z.string().optional().describe('Start address of the IP netblock.'),
     end_address: z.string().optional().describe('End address of the IP netblock.'),
+    covers_query: z
+      .boolean()
+      .nullable()
+      .optional()
+      .describe(
+        'Whether this registration contains the entire requested CIDR. Null for missing or incomparable bounds. Omitted for a bare address.',
+      ),
+    uncovered_ranges: z
+      .array(
+        z
+          .object({
+            start_address: z
+              .string()
+              .describe('First address outside this registration, inclusive.'),
+            end_address: z.string().describe('Last address of this uncovered interval, inclusive.'),
+          })
+          .describe('An inclusive interval outside the returned registration.'),
+      )
+      .optional()
+      .describe(
+        'When covers_query is false, every part of the queried CIDR outside the returned range, in ascending order and in the query address family.',
+      ),
     cidr: z
       .string()
       .optional()
@@ -125,6 +148,11 @@ export const whoisLookupIp = tool('whois_lookup_ip', {
       .string()
       .optional()
       .describe('PTR failure explanation; RDAP data remains usable.'),
+    ptr_extended_errors: extendedErrorsSchema
+      .optional()
+      .describe(
+        'Resolver diagnostics from recovered queries along the reverse DNS lookup, in traversal order.',
+      ),
     rdap_source: z
       .string()
       .optional()
@@ -193,9 +221,19 @@ export const whoisLookupIp = tool('whois_lookup_ip', {
     if (result.org_name) lines.push(`**Organization:** ${literal(result.org_name)}`);
     if (result.cidrs.length) lines.push(`**CIDRs:** ${result.cidrs.map(literal).join(', ')}`);
     if (result.cidr) lines.push(`**CIDR:** ${literal(result.cidr)}`);
-    if (result.start_address && result.end_address) {
+    if (result.start_address !== undefined && result.end_address !== undefined) {
       lines.push(`**Range:** ${literal(result.start_address)} — ${literal(result.end_address)}`);
+    } else if (result.start_address !== undefined) {
+      lines.push(`**Range Start:** ${literal(result.start_address)}`);
+    } else if (result.end_address !== undefined) {
+      lines.push(`**Range End:** ${literal(result.end_address)}`);
     }
+    if (result.covers_query !== undefined)
+      lines.push(
+        `**Covers Query:** ${result.covers_query === null ? 'Unknown' : result.covers_query ? 'Yes' : 'No'}`,
+      );
+    for (const gap of result.uncovered_ranges ?? [])
+      lines.push(`**Uncovered:** ${literal(gap.start_address)} — ${literal(gap.end_address)}`);
     if (result.name) lines.push(`**Network Name:** ${literal(result.name)}`);
     if (result.type) lines.push(`**Type:** ${literal(result.type)}`);
     if (result.ip_version) lines.push(`**IP Version:** ${literal(result.ip_version)}`);
@@ -208,6 +246,7 @@ export const whoisLookupIp = tool('whois_lookup_ip', {
     lines.push(`**Reverse DNS (PTR):** ${literal(result.ptr ?? 'Not available')}`);
     lines.push(`**PTR Status:** ${result.ptr_status}`);
     if (result.ptr_source_error) lines.push(`**PTR Error:** ${literal(result.ptr_source_error)}`);
+    if (result.ptr_extended_errors) lines.push(formatExtendedErrors(result.ptr_extended_errors));
     if (result.routing) {
       const routing = result.routing;
       lines.push(

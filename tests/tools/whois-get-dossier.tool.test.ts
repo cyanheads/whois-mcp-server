@@ -53,6 +53,7 @@ const dnsResult: DnsLookupResult = {
   query_sources: (['A', 'MX', 'NS', 'TXT'] as const).map((type) => ({
     type,
     source: 'cloudflare',
+    dnssec_validated: null,
   })),
   domain: 'github.com',
   nxdomain: false,
@@ -69,6 +70,7 @@ const nxdomainDnsResult: DnsLookupResult = {
   query_sources: (['A', 'MX', 'NS', 'TXT'] as const).map((type) => ({
     type,
     source: 'cloudflare',
+    dnssec_validated: null,
   })),
   domain: 'nonexistent.example.com',
   nxdomain: true,
@@ -236,7 +238,7 @@ describe('whoisGetDossier', () => {
 
   it('infers Cloudflare as NS provider from cloudflare NS records', async () => {
     const cloudflareNs: DnsLookupResult = {
-      query_sources: [{ type: 'NS', source: 'cloudflare' }],
+      query_sources: [{ type: 'NS', source: 'cloudflare', dnssec_validated: null }],
       domain: 'cloudflare.com',
       nxdomain: false,
       records: [{ type: 'NS', name: 'cloudflare.com', ttl: 3600, data: 'ns1.cloudflare.com.' }],

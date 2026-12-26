@@ -5,8 +5,8 @@
 
 // ─── Raw RDAP upstream types ─────────────────────────────────────────────────
 
-/** vCard array as returned by RDAP (RFC 6350 format) */
-export type VCard = [string, unknown][];
+/** jCard properties (RFC 7095): name, parameters, value type and one or more values. */
+export type VCard = [string, Record<string, unknown>, string, unknown, ...unknown[]][];
 
 /** Raw RDAP entity object */
 export interface RdapEntity {
@@ -122,10 +122,14 @@ export interface NormalizedDomain {
   registrant_org?: string;
   registrant_redacted: boolean | null;
   registrar?: string;
+  registrar_abuse_email?: string;
+  registrar_abuse_phone?: string;
   registrar_detail?: {
     status: 'found' | 'no_referral' | 'failed';
     source?: string;
     registrant_org?: string;
+    registrant_country?: string;
+    registrant_region?: string;
     registrant_redacted?: boolean | null;
     source_error?: string;
   };
@@ -140,6 +144,7 @@ export interface NormalizedIpNetwork {
   cidr?: string;
   cidrs: string[];
   country?: string;
+  covers_query?: boolean | null;
   end_address?: string;
   handle?: string;
   ip: string;
@@ -155,6 +160,7 @@ export interface NormalizedIpNetwork {
   registration_date?: string;
   start_address?: string;
   type?: string;
+  uncovered_ranges?: Array<{ start_address: string; end_address: string }>;
 }
 
 /** Normalized ASN record */

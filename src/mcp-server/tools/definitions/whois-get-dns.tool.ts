@@ -8,14 +8,15 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getDohService } from '@/services/doh/doh-service.js';
 import { DNS_TYPE_NUMBERS, type DnsRecordType } from '@/services/doh/types.js';
 import { dnsNameInput, requireDomainName, unicodeDomainOutput } from './_fqdn.js';
-import { literal } from './_literal.js';
+import { fencedLiteral, literal } from './_literal.js';
+import { formatQuerySources, querySourcesSchema } from './_query-sources.js';
 
 const DNS_RECORD_TYPES = Object.keys(DNS_TYPE_NUMBERS) as DnsRecordType[];
 const LITERAL_DATA_TYPES = new Set<DnsRecordType>(['SRV', 'DS', 'DNSKEY', 'TLSA', 'HTTPS']);
 
 export const whoisGetDns = tool('whois_get_dns', {
   title: 'DNS Record Lookup',
-  description: `Fetch DNS records for a domain via DNS-over-HTTPS. Supports ${DNS_RECORD_TYPES.join(', ')}. Multiple types are fetched in parallel. NXDOMAIN is returned as nxdomain: true when the terminal name does not exist. Preceding alias answers are retained. NOERROR with no answers is empty data. DNS failure codes and truncated responses are errors after retries and fallback. TXT, SRV, DS, DNSKEY, TLSA, and HTTPS data are rendered literally as returned by the resolver.`,
+  description: `Fetch DNS records via DNS-over-HTTPS. Supports ${DNS_RECORD_TYPES.join(', ')}. Types resolve in parallel. NXDOMAIN means an absent terminal name and retains preceding aliases. NOERROR without answers is empty data. Each query reports the resolver AD flag and any prior extended DNS errors. DNS failures and truncation are errors if no resolver succeeds. TXT, SRV, DS, DNSKEY, TLSA, and HTTPS data retain their literal presentation.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -50,36 +51,23 @@ export const whoisGetDns = tool('whois_get_dns', {
           })
           .describe('A single DNS resource record.'),
       )
-      .describe('DNS records returned for the requested types.'),
+      .describe(
+        'Matching CNAMEs across queries retain the first requested presentation and minimum TTL. Duplicates within a single reply remain distinct.',
+      ),
     source: z
       .enum(['cloudflare', 'nextdns'])
       .describe(
         'Aggregate resolver indicator: cloudflare when any query consumed a successful Cloudflare response; ' +
           'otherwise nextdns. See query_sources for each requested type.',
       ),
-    query_sources: z
-      .array(
-        z
-          .object({
-            type: z
-              .enum(DNS_RECORD_TYPES)
-              .describe('Requested DNS record type, which may differ from an answer type.'),
-            source: z
-              .enum(['cloudflare', 'nextdns'])
-              .describe(
-                'Resolver whose successful response was consumed, including empty answers and NXDOMAIN.',
-              ),
-          })
-          .describe('Resolver attribution for one requested type.'),
-      )
-      .describe('One entry per unique requested type, in first-requested order.'),
+    query_sources: querySourcesSchema,
   }),
 
   errors: [
     {
       reason: 'dns_response_failed',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Resolvers return a DNS failure status or truncated response after retry and fallback.',
+      when: 'A requested type failed with a DNS failure status, truncation or malformed response. Validation failures take priority in request order. Malformed responses and DNSSEC validation failures are not retryable.',
       recovery: 'Retry the DNS query later or choose another record type.',
       thrownBy: 'service',
       retryable: true,
@@ -102,9 +90,7 @@ export const whoisGetDns = tool('whois_get_dns', {
     lines.push(
       `**Source (aggregate):** ${result.source} — ${result.source === 'cloudflare' ? 'at least one query used Cloudflare' : 'all queries used NextDNS'}`,
     );
-    lines.push(
-      `**Query sources:** ${result.query_sources.map((query) => `${query.type}: ${query.source}`).join(', ')}`,
-    );
+    lines.push(formatQuerySources(result.query_sources));
     lines.push(
       `**NXDOMAIN:** ${result.nxdomain === true ? 'Yes — at least one query returned NXDOMAIN' : 'No'}`,
     );
@@ -115,11 +101,7 @@ export const whoisGetDns = tool('whois_get_dns', {
       for (const rec of recs) {
         // Backticks distinguish TXT data visually; they are not a security boundary.
         if (type === 'TXT') {
-          let longestRun = 0;
-          for (const run of rec.data.matchAll(/`+/g))
-            longestRun = Math.max(longestRun, run[0].length);
-          const fence = '`'.repeat(Math.max(3, longestRun + 1));
-          lines.push(`- name: ${rec.name} | TTL: ${rec.ttl}s`, `${fence}\n${rec.data}\n${fence}`);
+          lines.push(`- name: ${rec.name} | TTL: ${rec.ttl}s`, fencedLiteral(rec.data));
         } else if (LITERAL_DATA_TYPES.has(type)) {
           lines.push(`- name: ${rec.name} | TTL: ${rec.ttl}s | data: ${literal(rec.data)}`);
         } else lines.push(`- **${rec.data}** | name: ${rec.name} | TTL: ${rec.ttl}s`);

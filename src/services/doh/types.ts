@@ -3,6 +3,8 @@
  * @module services/doh/types
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
+
 /** DNS type numeric codes */
 export const DNS_TYPE_NUMBERS = {
   A: 1,
@@ -24,26 +26,35 @@ export const DNS_TYPE_NUMBERS = {
 /** DNS record types supported by the server */
 export type DnsRecordType = keyof typeof DNS_TYPE_NUMBERS;
 
-/** Raw DNS answer from DoH JSON API */
-export interface DohAnswer {
-  data: string;
-  name: string;
-  TTL: number;
-  type: number;
+/** A diagnostic from a failed resolver, distinct from the answering source. */
+export interface ExtendedDnsError {
+  code: number;
+  resolver: DnsResolver;
+  text: string;
 }
 
-/** Raw DoH JSON response */
-export interface DohResponse {
-  AD?: boolean;
-  Answer?: DohAnswer[];
-  Authority?: DohAnswer[];
-  CD?: boolean;
-  Question?: Array<{ name: string; type: number }>;
-  RA?: boolean;
-  RD?: boolean;
-  Status: number;
-  TC?: boolean;
+/** Resolvers available for DNS queries. */
+export type DnsResolver = 'cloudflare' | 'nextdns';
+
+/** AD is an assertion by the resolver, independent of registry signing. */
+export interface DnsQuerySource {
+  dnssec_validated: boolean | null;
+  extended_errors?: ExtendedDnsError[];
+  source: DnsResolver;
+  type: DnsRecordType;
 }
+
+/** Validate the envelope first. A failed or truncated response can carry partial records. */
+export const dohResponseSchema = z.object({
+  AD: z.unknown().optional(),
+  Comment: z.unknown().optional(),
+  Status: z.uint32().max(4095),
+  TC: z.boolean().nullish(),
+  Answer: z.unknown().optional(),
+});
+
+/** Validated DoH reply before normalization. */
+export type DohResponse = z.infer<typeof dohResponseSchema>;
 
 /** A single normalized DNS record */
 export interface NormalizedDnsRecord {
@@ -57,13 +68,14 @@ export interface NormalizedDnsRecord {
 export interface DnsLookupResult {
   domain: string;
   nxdomain: boolean;
-  query_sources: Array<{ type: DnsRecordType; source: 'cloudflare' | 'nextdns' }>;
+  query_sources: DnsQuerySource[];
   records: NormalizedDnsRecord[];
-  source: 'cloudflare' | 'nextdns';
+  source: DnsResolver;
 }
 
 /** Best-effort reverse lookup distinguishes a hostname, successful absence and failure. */
-export type PtrLookupResult =
+export type PtrLookupResult = { ptr_extended_errors?: ExtendedDnsError[] } & (
   | { ptr: string; ptr_status: 'found' }
   | { ptr: null; ptr_status: 'not_found' }
-  | { ptr: null; ptr_status: 'failed'; ptr_source_error: string };
+  | { ptr: null; ptr_status: 'failed'; ptr_source_error: string }
+);

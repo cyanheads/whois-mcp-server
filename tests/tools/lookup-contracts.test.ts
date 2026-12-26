@@ -217,6 +217,28 @@ describe('lookup characterization', () => {
     },
   );
 
+  it('retains PTR resolver diagnostics alongside a successful reverse lookup', async () => {
+    http = upstream({
+      dns: (_, url) =>
+        url.hostname === 'cloudflare-dns.com'
+          ? Response.json({ Status: 2, Comment: ['EDE(6): DNSSEC Bogus'] })
+          : Response.json({
+              Status: 0,
+              Answer: [{ type: 12, name: '8.8.8.8.in-addr.arpa.', TTL: 60, data: 'dns.example.' }],
+            }),
+    });
+    const result = await runToolContract(whoisLookupIp, { ip: '::ffff:8.8.8.8/120' });
+    expect(result.structuredContent).toMatchObject({
+      ptr: 'dns.example',
+      ptr_status: 'found',
+      ptr_extended_errors: [{ resolver: 'cloudflare', code: 6, text: 'DNSSEC Bogus' }],
+      covers_query: null,
+    });
+    expect(textOf(result)).toContain('cloudflare EDE(6): DNSSEC Bogus');
+    expect(textOf(result)).toContain('dns.example');
+    expect(http.calls).toHaveLength(4);
+  });
+
   it('retains no RDAP coverage as unknown availability data', async () => {
     http = upstream({ coverage: false });
     const result = await runToolContract(whoisCheckAvailability, { domain: 'example.local' });

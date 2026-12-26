@@ -31,6 +31,230 @@ function dossier(records: Partial<Record<DnsRecordType, string[]>>) {
   return runToolContract(whoisGetDossier, { domain: 'example.com' });
 }
 
+describe('dossier DNS ownership', () => {
+  it.each([true, false])(
+    'reports both failed lookups with DNSSEC evidence present=%s',
+    async (validation) => {
+      vi.useFakeTimers();
+      try {
+        http = upstream({
+          rdap: () => Response.json({ ldhName: 'mismatch.example' }),
+          dns: () =>
+            Response.json({
+              Status: 2,
+              Comment: validation
+                ? ['EDE(8): Signature Expired']
+                : ['EDE(22): No Reachable Authority'],
+            }),
+        });
+        const pending = runToolContract(whoisGetDossier, { domain: 'example.com' });
+        await vi.runAllTimersAsync();
+        const result = await pending;
+        const diagnostic = validation
+          ? 'EDE(8): Signature Expired'
+          : 'EDE(22): No Reachable Authority';
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            data: {
+              reason: 'both_legs_failed',
+              rdap_error: expect.stringContaining('matching domain'),
+              dns_error: expect.stringContaining(diagnostic),
+              ...(validation ? { retryable: false } : {}),
+            },
+          },
+        });
+        const text = textOf(result);
+        expect(text).toContain('matching domain');
+        expect(text).toContain(diagnostic);
+        if (validation) {
+          expect(text).toMatch(/DS.*DNSKEY.*dnssec_signed/);
+          expect(text).toContain('not retryable');
+        } else {
+          expect(text).not.toContain('DNSKEY');
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('preserves resolver order and first-record hints when the queried name is an alias', async () => {
+    http = upstream({
+      dns: (type) =>
+        Response.json({
+          Status: 0,
+          Answer: [
+            { type: 5, name: 'example.com', data: 'alias.example.net.', TTL: 300 },
+            ...(type === 'NS'
+              ? [
+                  { type: 2, name: 'alias.example.net', data: 'ns.cloudflare.com.', TTL: 120 },
+                  { type: 2, name: 'alias.example.net', data: 'ns.google.com.', TTL: 120 },
+                ]
+              : []),
+          ],
+        }),
+    });
+    const result = await runToolContract(whoisGetDossier, { domain: 'example.com' });
+    expect(result.structuredContent).toMatchObject({
+      ns_records: ['ns.cloudflare.com', 'ns.google.com'],
+      ns_provider: 'Cloudflare',
+      registered: true,
+    });
+    expect(textOf(result)).toContain('**NS Provider:** Cloudflare');
+    expect(
+      http.calls.filter(({ request }) => new URL(request.url).searchParams.has('type')),
+    ).toHaveLength(4);
+    expect(result.structuredContent).toMatchObject({
+      aliases: [{ name: 'example.com', target: 'alias.example.net.' }],
+      record_owners: { NS: ['alias.example.net', 'alias.example.net'], A: [], MX: [], TXT: [] },
+    });
+    expect(textOf(result)).toContain('**NS Provider:** Cloudflare (owner alias.example.net)');
+  });
+
+  it('keeps distinct chains, per-value owners, null MX and repeated TXT separate from parent registration', async () => {
+    const first = { type: 5, name: 'www.example.com', data: 'edge.example.net.', TTL: 20 };
+    const second = { type: 5, name: 'edge.example.net', data: 'web.example.org.', TTL: 20 };
+    const answers: Partial<Record<DnsRecordType, (typeof first)[]>> = {
+      A: [first, second, { type: 1, name: 'web.example.org', data: '192.0.2.1', TTL: 10 }],
+      MX: [
+        first,
+        { ...second, data: 'mail.example.org.' },
+        { type: 15, name: 'mail.example.org.', data: '0 .', TTL: 10 },
+      ],
+      TXT: [
+        { type: 16, name: 'TXT.example.org.', data: 'a`b', TTL: 30 },
+        { type: 16, name: 'other.example.net', data: 'a`b', TTL: 10 },
+      ],
+    };
+    http = upstream({
+      rdap: (url) =>
+        url.pathname === '/domain/example.com'
+          ? Response.json({ ldhName: 'example.com' })
+          : new Response(null, { status: 404 }),
+      dns: (type) => Response.json({ Status: 0, AD: type === 'A', Answer: answers[type] ?? [] }),
+    });
+    const result = await runToolContract(whoisGetDossier, { domain: 'www.EXAMPLE.com' });
+    expect(result.structuredContent).toMatchObject({
+      domain: 'www.example.com',
+      registration_domain: 'example.com',
+      aliases: [
+        { name: 'www.example.com', target: 'edge.example.net.' },
+        { name: 'edge.example.net', target: 'web.example.org.' },
+        { name: 'edge.example.net', target: 'mail.example.org.' },
+      ],
+      record_owners: {
+        A: ['web.example.org'],
+        MX: ['mail.example.org.'],
+        NS: [],
+        TXT: ['TXT.example.org.', 'other.example.net'],
+      },
+      txt_records: ['a`b', 'a`b'],
+      mx_records: ['0 .'],
+      mx_provider: null,
+    });
+    const text = textOf(result);
+    expect(text).toContain('**CNAME:** edge.example.net → web.example.org.');
+    expect(text).toContain('**CNAME:** edge.example.net → mail.example.org.');
+    expect(text).toContain('**A:** 192.0.2.1 (owner web.example.org)');
+    expect(text).toContain('**Null MX:** mail.example.org. explicitly accepts no mail.');
+    expect(text).toContain('**TXT:** TXT.example.org.\n```\na`b\n```');
+    expect(text).toContain('**TXT:** other.example.net\n```\na`b\n```');
+  });
+
+  it('attributes validation to the answering resolver while retaining the primary DNS failure', async () => {
+    http = upstream({
+      rdap: () => Response.json({ ldhName: 'example.com', secureDNS: { delegationSigned: true } }),
+      dns: (type, url) =>
+        type === 'A' && url.hostname === 'cloudflare-dns.com'
+          ? Response.json({ Status: 2, Comment: ['EDE(9): DNSKEY Missing'] })
+          : Response.json({ Status: 0, AD: type === 'A' ? false : undefined }),
+    });
+    const result = await runToolContract(whoisGetDossier, { domain: 'example.com' });
+    expect(result.structuredContent).toMatchObject({
+      dnssec_signed: true,
+      query_sources: [
+        {
+          type: 'A',
+          source: 'nextdns',
+          dnssec_validated: false,
+          extended_errors: [{ resolver: 'cloudflare', code: 9, text: 'DNSKEY Missing' }],
+        },
+        { type: 'MX', dnssec_validated: null },
+        { type: 'NS', dnssec_validated: null },
+        { type: 'TXT', dnssec_validated: null },
+      ],
+    });
+    expect(textOf(result)).toContain('**DNSSEC:** Signed');
+    expect(textOf(result)).toContain('A: nextdns (AD: false)');
+    expect(textOf(result)).toContain('cloudflare EDE(9): DNSKEY Missing');
+  });
+
+  it('keeps the alias on terminal NXDOMAIN even without an address', async () => {
+    http = upstream({
+      dns: (type) =>
+        Response.json({
+          Status: 3,
+          Answer:
+            type === 'A' ? [{ type: 5, name: 'example.com', data: 'absent.example.', TTL: 0 }] : [],
+        }),
+    });
+    const result = await runToolContract(whoisGetDossier, { domain: 'example.com' });
+    expect(result.structuredContent).toMatchObject({
+      dns_nxdomain: true,
+      aliases: [{ name: 'example.com', target: 'absent.example.' }],
+      record_owners: { A: [], MX: [], NS: [], TXT: [] },
+    });
+    expect(textOf(result)).toContain('**CNAME:** example.com → absent.example.');
+    expect(textOf(result)).toContain('terminal name');
+  });
+
+  it('attributes a registrar abuse contact to the fallback registration without following a referral', async () => {
+    http = upstream({
+      rdap: (url) =>
+        url.pathname === '/domain/example.com'
+          ? Response.json({
+              ldhName: 'example.com',
+              entities: [
+                {
+                  roles: ['registrar'],
+                  entities: [
+                    {
+                      roles: ['abuse'],
+                      vcardArray: [
+                        'vcard',
+                        [
+                          ['email', {}, 'text', 'abuse@example.net'],
+                          ['tel', { type: 'voice' }, 'uri', 'tel:+1.5550100'],
+                        ],
+                      ],
+                    },
+                  ],
+                },
+              ],
+              links: [
+                {
+                  rel: 'related',
+                  type: 'application/rdap+json',
+                  href: 'https://registrar.example/domain/example.com',
+                },
+              ],
+            })
+          : new Response(null, { status: 404 }),
+    });
+    const result = await runToolContract(whoisGetDossier, { domain: 'www.example.com' });
+    expect(result.structuredContent).toMatchObject({
+      registration_domain: 'example.com',
+      registrar_abuse_email: 'abuse@example.net',
+      registrar_abuse_phone: 'tel:+1.5550100',
+      aliases: [],
+      record_owners: { A: [], MX: [], NS: [], TXT: [] },
+    });
+    expect(textOf(result)).toContain('**Registrar Abuse Email:** abuse@example.net');
+    expect(textOf(result)).toContain('**Registrar Abuse Phone:** tel:+1.5550100');
+    expect(http.calls).toHaveLength(7);
+  });
+});
+
 describe('dossier characterization', () => {
   it('keeps an exact third-level .name registration', async () => {
     http = upstream({
@@ -50,6 +274,11 @@ describe('dossier characterization', () => {
     const result = await dossier({ MX: ['0 .'] });
     expect(result.structuredContent).toMatchObject({ mx_records: ['0 .'], mx_provider: null });
     expect(textOf(result)).toContain('**MX:** 0 .');
+    expect(result.structuredContent).toMatchObject({
+      aliases: [],
+      record_owners: { MX: ['example.com'] },
+    });
+    expect(textOf(result)).toContain('**Null MX:** example.com explicitly accepts no mail.');
     expect(textOf(result)).toContain('accepts no mail');
   });
   it('keeps ordinary and absent MX evidence distinct', async () => {
@@ -109,6 +338,9 @@ describe('dossier characterization', () => {
       dns_source_error: expect.stringContaining('RCODE 2'),
     });
     expect(textOf(result)).toContain('DNS:** Failed');
+    for (const field of ['aliases', 'record_owners', 'query_sources']) {
+      expect(result.structuredContent).not.toHaveProperty(field);
+    }
     vi.useRealTimers();
   });
   it.each([0, 1, 3])('preserves %s ordinary TXT values', async (count) => {

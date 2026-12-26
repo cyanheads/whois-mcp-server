@@ -18,6 +18,13 @@ import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { parse } from 'tldts';
 import { getServerConfig } from '@/config/server-config.js';
 import { normalizeDomainName } from '@/domain-name.js';
+import { ipv4String, type QueryCidr, queryCoverage } from './query-coverage.js';
+import {
+  firstAbuseEmail,
+  registrantEvidence,
+  registrarEvidence,
+  rirOrganization,
+} from './rdap-entities.js';
 import type {
   IanaBootstrap,
   NormalizedAsn,
@@ -25,9 +32,7 @@ import type {
   NormalizedIpNetwork,
   RdapAutnumRaw,
   RdapDomainRaw,
-  RdapEntity,
   RdapIpNetworkRaw,
-  VCard,
 } from './types.js';
 
 // IANA bootstrap endpoints
@@ -39,7 +44,10 @@ const IANA_ASN_BOOTSTRAP = 'https://data.iana.org/rdap/asn.json';
 const BOOTSTRAP_TTL_MS = 24 * 60 * 60 * 1000; // 24h
 
 /** Parsed lookup address; mapped IPv6 resolves through its embedded IPv4 address. */
-type ParsedIp = { valid: true; base: string; value: bigint; isIpv6: boolean; hasCidr: boolean };
+type ParsedIp = { valid: true; base: string; value: bigint; isIpv6: boolean } & (
+  | { hasCidr: false }
+  | ({ hasCidr: true } & QueryCidr)
+);
 
 /** Parse a complete IP/CIDR token, retaining base-address lookup semantics. */
 export function validateIp(ip: string): ParsedIp | { valid: false } {
@@ -55,15 +63,19 @@ export function validateIp(ip: string): ParsedIp | { valid: false } {
   const value = family === 6 ? ipv6ToBigInt(base) : ipv4ToBigInt(base);
   const mapped = family === 6 && value >> 32n === 0xffffn;
   const lookupValue = mapped ? value & 0xffffffffn : value;
-  const lookupBase = mapped
-    ? [24n, 16n, 8n, 0n].map((shift) => Number((lookupValue >> shift) & 255n)).join('.')
-    : base;
   return {
     valid: true,
-    base: lookupBase,
+    base: mapped ? ipv4String(lookupValue) : base,
     value: lookupValue,
     isIpv6: family === 6 && !mapped,
-    hasCidr: prefix !== undefined,
+    ...(prefix === undefined
+      ? { hasCidr: false }
+      : {
+          hasCidr: true,
+          queryValue: value,
+          width: family === 6 ? 128 : 32,
+          prefix: Number(prefix),
+        }),
   };
 }
 
@@ -143,77 +155,6 @@ function rirFromUrl(href: string): string | undefined {
   return;
 }
 
-/** Extract vCard field value by field name */
-function vcardField(vcard: VCard, fieldName: string, nonBlank = false): string | undefined {
-  for (const entry of vcard) {
-    if (Array.isArray(entry) && entry[0] === fieldName) {
-      const val = entry.at(3);
-      const text = Array.isArray(val) ? val[0] : val;
-      if (typeof text === 'string' && (!nonBlank || text.trim())) return text;
-    }
-  }
-  return;
-}
-
-/** Extract fn (full name / org name) from an entity's vcard */
-function entityName(entity: RdapEntity): string | undefined {
-  if (!entity.vcardArray) return;
-  const vcard = entity.vcardArray[1];
-  return vcardField(vcard, 'fn');
-}
-
-/** Find nested entity by role, searching recursively */
-function findEntityByRole(entities: RdapEntity[], role: string): RdapEntity | undefined {
-  for (const e of entities) {
-    if (e.roles?.includes(role)) return e;
-    if (e.entities) {
-      const found = findEntityByRole(e.entities, role);
-      if (found) return found;
-    }
-  }
-  return;
-}
-
-/** Extract registrar IANA ID from publicIds */
-function registrarIanaId(entity: RdapEntity): string | undefined {
-  return entity.publicIds?.find((p) => p.type === 'IANA Registrar ID')?.identifier;
-}
-
-const REDACTED_VALUES = new Set([
-  'REDACTED FOR PRIVACY',
-  'REDACTED REGISTRANT',
-  'REDACTED',
-  'DATA REDACTED',
-  'NOT DISCLOSED',
-]);
-/** Registrant organization and explicit, scoped privacy evidence; absence stays unknown. */
-function registrantEvidence(raw: RdapDomainRaw): {
-  registrant_org?: string;
-  registrant_redacted: true | null;
-} {
-  const registrant = findEntityByRole(raw.entities ?? [], 'registrant');
-  const org = registrant?.vcardArray ? vcardField(registrant.vcardArray[1], 'org') : undefined;
-  const placeholder = (value: string | undefined) =>
-    value !== undefined && REDACTED_VALUES.has(value.trim().toUpperCase());
-  const entityRedaction =
-    registrant &&
-    (placeholder(entityName(registrant)) ||
-      placeholder(org) ||
-      (registrant.redacted?.length ?? 0) > 0 ||
-      registrant.remarks?.some((remark) =>
-        /redact|privacy/i.test([remark.title, ...(remark.description ?? [])].join(' ')),
-      ));
-  const scopedRedaction = raw.redacted?.some((entry) =>
-    /registrant/i.test(
-      [entry.name?.type, entry.name?.description, entry.prePath, entry.postPath].join(' '),
-    ),
-  );
-  return {
-    ...(org && !placeholder(org) ? { registrant_org: org } : {}),
-    registrant_redacted: entityRedaction || scopedRedaction ? true : null,
-  };
-}
-
 /** Validate the primary object's identity without requiring optional registry fields. */
 function primaryDomain(raw: unknown, domain: string): RdapDomainRaw {
   const failure = () =>
@@ -253,73 +194,28 @@ function normalizeDomain(
     .map((ns) => (ns.ldhName ?? ns.unicodeName ?? '').toLowerCase())
     .filter(Boolean);
 
-  const entities = raw.entities ?? [];
-  const registrarEntity = findEntityByRole(entities, 'registrar');
-  const registrar = registrarEntity ? entityName(registrarEntity) : undefined;
-  const registrarIanaIdVal = registrarEntity ? registrarIanaId(registrarEntity) : undefined;
-
-  const evidence = registrantEvidence(raw);
-
   const rdapLastUpdated = getDate('last update of RDAP database');
   const createdDate = getDate('registration');
   const updatedDate = getDate('last changed');
   const expiryDate = getDate('expiration');
 
-  // Build with exactOptionalPropertyTypes compliance using type assertion on optional fields
   const result: NormalizedDomain & { rdap_coverage: true } = {
     domain: domain.toLowerCase(),
     rdap_coverage: true,
     status: raw.status ?? [],
     nameservers,
     dnssec_signed: raw.secureDNS?.delegationSigned ?? null,
-    ...evidence,
+    ...registrarEvidence(raw.entities ?? []),
+    ...registrantEvidence(raw, 'registry'),
   };
 
   if (raw.handle !== undefined) result.handle = raw.handle;
-  if (registrar !== undefined) result.registrar = registrar;
-  if (registrarIanaIdVal !== undefined) result.registrar_iana_id = registrarIanaIdVal;
   if (createdDate !== undefined) result.created_date = createdDate;
   if (updatedDate !== undefined) result.updated_date = updatedDate;
   if (expiryDate !== undefined) result.expiry_date = expiryDate;
   if (rdapLastUpdated !== undefined) result.rdap_last_updated = rdapLastUpdated;
 
   return result;
-}
-
-/** Find the first usable abuse email in provider entity order, including nested contacts. */
-function firstAbuseEmail(entities: RdapEntity[]): string | undefined {
-  for (const entity of entities) {
-    const card = entity.vcardArray?.[1];
-    if (entity.roles?.includes('abuse') && Array.isArray(card)) {
-      const email = vcardField(card, 'email', true);
-      if (email !== undefined) return email;
-    }
-    if (entity.entities) {
-      const nested = firstAbuseEmail(entity.entities);
-      if (nested !== undefined) return nested;
-    }
-  }
-  return;
-}
-
-/** RIPE assigns the registrant role to maintainers as well as organizations. */
-function rirOrganization(entities: RdapEntity[], rir: string | undefined): string | undefined {
-  if (rir === 'RIPE') {
-    for (const entity of entities) {
-      const card = entity.vcardArray?.[1];
-      if (
-        entity.roles?.includes('registrant') &&
-        Array.isArray(card) &&
-        vcardField(card, 'kind') === 'org'
-      ) {
-        const name = vcardField(card, 'fn', true);
-        if (name !== undefined) return name;
-      }
-    }
-    return;
-  }
-  const registrant = findEntityByRole(entities, 'registrant');
-  return registrant ? entityName(registrant) : undefined;
 }
 
 /** Normalize shared evidence from the queried IP or ASN object. */
@@ -364,6 +260,7 @@ function rirResponseObject(raw: unknown): object {
 function normalizeIpNetwork(
   raw: RdapIpNetworkRaw,
   ip: string,
+  parsed: ParsedIp,
   responseUrl: string,
 ): NormalizedIpNetwork {
   const { rir, fields } = rirObjectEvidence(raw, responseUrl);
@@ -384,8 +281,21 @@ function normalizeIpNetwork(
   };
 
   if (raw.handle !== undefined) result.handle = raw.handle;
-  if (raw.startAddress !== undefined) result.start_address = raw.startAddress;
-  if (raw.endAddress !== undefined) result.end_address = raw.endAddress;
+  if (typeof raw.startAddress === 'string') result.start_address = raw.startAddress;
+  if (typeof raw.endAddress === 'string') result.end_address = raw.endAddress;
+  if (parsed.hasCidr) {
+    const bound = (address: string | undefined) => {
+      if (!address || address.includes('%') || isIP(address) !== (parsed.isIpv6 ? 6 : 4)) return;
+      if (parsed.isIpv6) return ipv6ToBigInt(address);
+      const value = ipv4ToBigInt(address);
+      // Keep the full query width even when the IPv4 lookup came from a prefix shorter than /96.
+      return parsed.width === 128 ? (0xffffn << 32n) | value : value;
+    };
+    Object.assign(
+      result,
+      queryCoverage(parsed, bound(result.start_address), bound(result.end_address)),
+    );
+  }
   if (raw.ipVersion !== undefined) result.ip_version = raw.ipVersion;
   if (raw.name !== undefined) result.name = raw.name;
   if (raw.type !== undefined) result.type = raw.type;
@@ -653,7 +563,7 @@ export class RdapService {
         detail.ldhName.toLowerCase() !== domain.toLowerCase()
       )
         throw serviceUnavailable('Registrar response does not contain the matching domain object.');
-      const evidence = registrantEvidence(detail as RdapDomainRaw);
+      const evidence = registrantEvidence(detail as RdapDomainRaw, 'registrar');
       return { status: 'found', source: response.url || url.href, ...evidence };
     } catch (error) {
       ctx.signal.throwIfAborted();
@@ -781,7 +691,12 @@ export class RdapService {
         },
       );
 
-      return normalizeIpNetwork(rirResponseObject(raw) as RdapIpNetworkRaw, ip, responseUrl);
+      return normalizeIpNetwork(
+        rirResponseObject(raw) as RdapIpNetworkRaw,
+        ip,
+        parsed,
+        responseUrl,
+      );
     } catch (err) {
       // RDAP 404 on an IP lookup means no netblock record exists upstream
       if (isRdapNotFound(err)) {

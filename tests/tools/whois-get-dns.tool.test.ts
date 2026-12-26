@@ -29,7 +29,7 @@ async function getDohMock() {
 // --- fixtures ---------------------------------------------------------------
 
 const noRecordResult: DnsLookupResult = {
-  query_sources: [{ type: 'A', source: 'cloudflare' }],
+  query_sources: [{ type: 'A', source: 'cloudflare', dnssec_validated: null }],
   domain: 'example.com',
   nxdomain: false,
   records: [],
@@ -38,7 +38,7 @@ const noRecordResult: DnsLookupResult = {
 
 // CRITICAL: NXDOMAIN is DATA not an error — nxdomain: true in result, not thrown
 const nxdomainResult: DnsLookupResult = {
-  query_sources: [{ type: 'A', source: 'cloudflare' }],
+  query_sources: [{ type: 'A', source: 'cloudflare', dnssec_validated: null }],
   domain: 'does-not-exist-in-dns.example',
   nxdomain: true,
   records: [],
@@ -49,6 +49,7 @@ const dnsWithRecords: DnsLookupResult = {
   query_sources: (['A', 'MX', 'NS', 'TXT'] as const).map((type) => ({
     type,
     source: 'cloudflare',
+    dnssec_validated: true,
   })),
   domain: 'example.com',
   nxdomain: false,
@@ -147,7 +148,7 @@ describe('whoisGetDns', () => {
 
   it('handles sparse upstream payload — no Answer records', () => {
     const sparse: DnsLookupResult = {
-      query_sources: [{ type: 'A', source: 'cloudflare' }],
+      query_sources: [{ type: 'A', source: 'cloudflare', dnssec_validated: null }],
       domain: 'sparse.com',
       nxdomain: false,
       records: [],
@@ -162,7 +163,7 @@ describe('whoisGetDns', () => {
 
   it('formats output with nextdns source correctly', () => {
     const nextdnsResult: DnsLookupResult = {
-      query_sources: [{ type: 'CAA', source: 'nextdns' }],
+      query_sources: [{ type: 'CAA', source: 'nextdns', dnssec_validated: false }],
       domain: 'example.com',
       nxdomain: false,
       records: [

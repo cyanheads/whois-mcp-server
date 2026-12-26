@@ -43,7 +43,7 @@ describe('provider rendering characterization', () => {
       domain: 'example.com',
       nxdomain: false,
       source: 'nextdns',
-      query_sources: [{ type: 'HTTPS', source: 'nextdns' }],
+      query_sources: [{ type: 'HTTPS', source: 'nextdns', dnssec_validated: null }],
       records: [{ type: 'HTTPS', name, ttl: 30, data }],
     });
     const text = textOf(result);
@@ -91,6 +91,8 @@ describe('provider rendering characterization', () => {
     for (const field of [
       'registrar',
       'registrar_iana_id',
+      'registrar_abuse_email',
+      'registrar_abuse_phone',
       'created_date',
       'expiry_date',
       'updated_date',
@@ -114,7 +116,13 @@ describe('provider rendering characterization', () => {
           ),
         }),
       );
-    for (const field of ['source', 'registrant_org', 'source_error'])
+    for (const field of [
+      'source',
+      'registrant_org',
+      'registrant_country',
+      'registrant_region',
+      'source_error',
+    ])
       texts.push(
         textOf({
           content: whoisLookupDomain.format!(
@@ -130,6 +138,8 @@ describe('provider rendering characterization', () => {
       'created_date',
       'expiry_date',
       'rdap_source_error',
+      'registrar_abuse_email',
+      'registrar_abuse_phone',
       'dns_source_error',
       'ns_provider',
       'mx_provider',

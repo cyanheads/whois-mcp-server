@@ -4,140 +4,278 @@
  * @module services/doh/doh-service
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
-import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
-import type {
-  DnsLookupResult,
-  DnsRecordType,
-  DohResponse,
-  NormalizedDnsRecord,
-  PtrLookupResult,
+import {
+  DNS_TYPE_NUMBERS,
+  type DnsLookupResult,
+  type DnsQuerySource,
+  type DnsRecordType,
+  type DnsResolver,
+  type DohResponse,
+  dohResponseSchema,
+  type ExtendedDnsError,
+  type NormalizedDnsRecord,
+  type PtrLookupResult,
 } from './types.js';
-import { DNS_TYPE_NUMBERS } from './types.js';
 
-const CLOUDFLARE_DOH = 'https://cloudflare-dns.com/dns-query';
-const NEXTDNS_DOH = 'https://dns.nextdns.io';
+const ENDPOINTS = {
+  cloudflare: 'https://cloudflare-dns.com/dns-query',
+  nextdns: 'https://dns.nextdns.io',
+};
 
-/** Map numeric type to DnsRecordType string */
-const TYPE_NUM_TO_NAME: Record<number, DnsRecordType> = Object.fromEntries(
-  Object.entries(DNS_TYPE_NUMBERS).map(([k, v]) => [v, k as DnsRecordType]),
-) as Record<number, DnsRecordType>;
+const TYPE_NUM_TO_NAME = new Map<number, DnsRecordType>(
+  (Object.keys(DNS_TYPE_NUMBERS) as DnsRecordType[]).map((type) => [DNS_TYPE_NUMBERS[type], type]),
+);
 
-export class DohService {
-  /** Fetch DNS records for one type from a single DoH endpoint */
-  private fetchSingleType(
-    domain: string,
-    type: DnsRecordType,
-    baseUrl: string,
-    timeoutMs: number,
-    ctx: Context,
-    source: 'cloudflare' | 'nextdns',
-  ): Promise<DohResponse> {
-    const url = `${baseUrl}?name=${encodeURIComponent(domain)}&type=${encodeURIComponent(type)}`;
+const DNSSEC_RECOVERY = {
+  retryable: false,
+  recovery: {
+    hint: 'Check DS and DNSKEY records with whois_get_dns and compare the registry dnssec_signed flag with whois_lookup_domain.',
+  },
+};
 
+/** An EDE is a 16-bit code. Free text outside the resolver's EDE prefix is not evidence. */
+function parseErrors(comment: unknown, resolver: DnsResolver): ExtendedDnsError[] {
+  const errors: ExtendedDnsError[] = [];
+  for (const item of Array.isArray(comment) ? comment : [comment]) {
+    if (typeof item !== 'string') continue;
+    const match = /^EDE\((\d{1,5})\): ?/.exec(item);
+    if (!match) continue;
+    const code = Number(match[1]);
+    if (code <= 65535) errors.push({ resolver, code, text: item.slice(match[0].length) });
+  }
+  return errors;
+}
+
+function withDiagnostics(message: string, details: ExtendedDnsError[]): string {
+  return `${message}${details.map(({ resolver, code, text }) => ` ${resolver} EDE(${code}): ${text}`).join('')}`;
+}
+
+interface QueryResult {
+  attribution: DnsQuerySource;
+  nxdomain: boolean;
+  records: NormalizedDnsRecord[];
+}
+
+const answers = z.array(z.looseObject({ type: z.uint32().max(65535) }));
+const recordFields = z.object({ name: z.string().min(1), TTL: z.uint32(), data: z.string() });
+
+/** Only supported RR types need an interpretable payload. */
+function parseRecords(answer: unknown): NormalizedDnsRecord[] {
+  const records: NormalizedDnsRecord[] = [];
+  for (const row of answers.parse(answer ?? [])) {
+    const type = TYPE_NUM_TO_NAME.get(row.type);
+    if (!type) continue;
+    const { name, TTL, data } = recordFields.parse(row);
+    records.push({ type, name, ttl: TTL, data });
+  }
+  return records;
+}
+
+/** Keep diagnostics local to one requested type, even when other types finish between attempts. */
+async function queryType(
+  domain: string,
+  type: DnsRecordType,
+  ctx: Context,
+): Promise<QueryResult | { failure: McpError; validationFailed: boolean }> {
+  const config = getServerConfig();
+  const diagnostics = new Map<string, ExtendedDnsError>();
+  let validationFailed = false;
+  const query = (source: DnsResolver): Promise<QueryResult> => {
+    const url = `${ENDPOINTS[source]}?name=${encodeURIComponent(domain)}&type=${type}`;
     return withRetry(
       async () => {
         ctx.signal.throwIfAborted();
-        const response = await fetchWithTimeout(url, timeoutMs, ctx, {
-          headers: {
-            Accept: 'application/dns-json',
-          },
+        const reply = await fetchWithTimeout(url, config.dohTimeoutMs, ctx, {
+          headers: { Accept: 'application/dns-json' },
           signal: ctx.signal,
         });
-        const data = (await response.json()) as DohResponse;
-        ctx.signal.throwIfAborted();
-        if (data.TC === true || (data.Status !== 0 && data.Status !== 3)) {
+        let data: DohResponse | undefined;
+        try {
+          data = dohResponseSchema.parse(await reply.json());
+          ctx.signal.throwIfAborted();
+          if (!data.TC && (data.Status === 0 || data.Status === 3)) {
+            return {
+              records: parseRecords(data.Answer),
+              nxdomain: data.Status === 3,
+              attribution: {
+                type,
+                source,
+                dnssec_validated: typeof data.AD === 'boolean' ? data.AD : null,
+                ...(diagnostics.size ? { extended_errors: [...diagnostics.values()] } : {}),
+              },
+            };
+          }
+        } catch (error) {
+          ctx.signal.throwIfAborted();
+          if (!(error instanceof SyntaxError || error instanceof z.ZodError)) throw error;
+          // Parser messages can quote provider body fragments. Only relay verified DNS fields.
+          const details = [...diagnostics.values()];
           throw serviceUnavailable(
-            `DNS ${type} query via ${source} failed: ${data.TC ? 'truncated response' : `RCODE ${data.Status}`}.`,
+            withDiagnostics(
+              `DNS ${type} query via ${source} failed: malformed resolver response.`,
+              details,
+            ),
             {
               reason: 'dns_response_failed',
               type,
               resolver: source,
-              status: data.Status,
-              truncated: data.TC === true,
-              recovery: { hint: 'Retry the DNS query later or choose another record type.' },
+              ...(data && { status: data.Status, truncated: data.TC === true }),
+              ...(details.length ? { extended_errors: details } : {}),
+              retryable: false,
+              recovery: validationFailed
+                ? DNSSEC_RECOVERY.recovery
+                : {
+                    hint: 'Check this record type with another resolver or query the remaining types separately.',
+                  },
             },
           );
         }
-        return data;
+
+        const errors = parseErrors(data.Comment, source);
+        for (const error of errors) diagnostics.set(JSON.stringify(error), error);
+        const rejected =
+          !data.TC && data.Status === 2 && errors.some(({ code }) => code >= 6 && code <= 12);
+        validationFailed ||= rejected;
+        const details = [...diagnostics.values()];
+        const reason = data.TC ? 'truncated response' : `RCODE ${data.Status}`;
+        throw serviceUnavailable(
+          withDiagnostics(`DNS ${type} query via ${source} failed: ${reason}.`, details),
+          {
+            reason: 'dns_response_failed',
+            type,
+            resolver: source,
+            status: data.Status,
+            truncated: data.TC === true,
+            ...(details.length ? { extended_errors: details } : {}),
+            ...(rejected ? DNSSEC_RECOVERY : {}),
+          },
+        );
       },
       {
         operation: `doh.fetchSingleType.${source}`,
         context: ctx,
-        maxRetries: getServerConfig().dohMaxRetries,
+        maxRetries: config.dohMaxRetries,
         baseDelayMs: 500,
         signal: ctx.signal,
       },
     );
-  }
+  };
 
-  /**
-   * Look up one or more DNS record types for a domain.
-   * CAA always uses NextDNS DoH (Cloudflare returns raw hex).
-   * Falls back to NextDNS if Cloudflare fails for any type.
-   * Returns `nxdomain: true` when NXDOMAIN (Status 3) is returned.
-   */
+  if (type !== 'CAA') {
+    try {
+      return await query('cloudflare');
+    } catch (error) {
+      ctx.signal.throwIfAborted();
+      if (error instanceof Error && error.name === 'AbortError') throw error;
+      if (
+        error instanceof McpError &&
+        (error.code === JsonRpcErrorCode.RequestCancelled ||
+          error.data?.reason === 'invalid_arguments')
+      )
+        throw error;
+    }
+  }
+  try {
+    return await query('nextdns');
+  } catch (error) {
+    ctx.signal.throwIfAborted();
+    if (
+      !(error instanceof McpError) ||
+      error.code === JsonRpcErrorCode.RequestCancelled ||
+      error.data?.reason === 'invalid_arguments'
+    )
+      throw error;
+    let failure = error;
+    // A generic fallback still gets its own retries before the primary diagnosis reaches the caller.
+    if (error.data?.reason === 'dns_response_failed') {
+      if (validationFailed && error.data.retryable !== false)
+        failure = serviceUnavailable(
+          error.message,
+          { ...error.data, ...DNSSEC_RECOVERY },
+          { cause: error },
+        );
+    } else if (diagnostics.size) {
+      const details = [...diagnostics.values()];
+      failure = new McpError(
+        error.code,
+        withDiagnostics(error.message, details),
+        {
+          ...error.data,
+          type,
+          resolver: 'nextdns',
+          extended_errors: details,
+        },
+        { cause: error },
+      );
+    }
+    return { failure, validationFailed };
+  }
+}
+
+function normalize(name: string): string {
+  return name.toLowerCase().replace(/\.$/, '');
+}
+
+/** Pair the nth copy in one reply with the nth copy in other replies. Never merge within a reply. */
+function collectRecords(replies: QueryResult[]): NormalizedDnsRecord[] {
+  const records: NormalizedDnsRecord[] = [];
+  const aliases = new Map<string, NormalizedDnsRecord[]>();
+  for (const reply of replies) {
+    const occurrences = new Map<string, number>();
+    for (const record of reply.records) {
+      if (record.type === 'CNAME' && replies.length > 1) {
+        const key = JSON.stringify([normalize(record.name), normalize(record.data)]);
+        const index = occurrences.get(key) ?? 0;
+        occurrences.set(key, index + 1);
+        const copies = aliases.get(key) ?? [];
+        const previous = copies[index];
+        if (previous) {
+          previous.ttl = Math.min(previous.ttl, record.ttl);
+          continue;
+        }
+        copies.push(record);
+        aliases.set(key, copies);
+      }
+      records.push(record);
+    }
+  }
+  return records;
+}
+
+export class DohService {
+  /** Resolve unique types in parallel but project replies in first-requested order. */
   async lookup(domain: string, types: DnsRecordType[], ctx: Context): Promise<DnsLookupResult> {
     ctx.signal.throwIfAborted();
-    const config = getServerConfig();
-    const records: NormalizedDnsRecord[] = [];
-    let nxdomain = false;
-    const querySources = await Promise.all(
-      [...new Set(types)].map(async (type) => {
-        // CAA always via NextDNS; everything else Cloudflare first
-        const primaryUrl = type === 'CAA' ? NEXTDNS_DOH : CLOUDFLARE_DOH;
-        let source: 'cloudflare' | 'nextdns' = type === 'CAA' ? 'nextdns' : 'cloudflare';
-
-        let resp: DohResponse;
-        try {
-          resp = await this.fetchSingleType(
-            domain,
-            type,
-            primaryUrl,
-            config.dohTimeoutMs,
-            ctx,
-            source,
-          );
-        } catch (error) {
-          ctx.signal.throwIfAborted();
-          if (type === 'CAA') throw error;
-          // Fallback to NextDNS for non-CAA types
-          resp = await this.fetchSingleType(
-            domain,
-            type,
-            NEXTDNS_DOH,
-            config.dohTimeoutMs,
-            ctx,
-            'nextdns',
-          );
-          source = 'nextdns';
-        }
-
-        // NXDOMAIN describes the terminal name; preceding CNAME answers remain useful.
-        if (resp.Status === 3) nxdomain = true;
-
-        for (const answer of resp.Answer ?? []) {
-          const typeName = TYPE_NUM_TO_NAME[answer.type];
-          if (!typeName) continue; // unknown numeric type — skip
-          records.push({
-            type: typeName,
-            name: answer.name,
-            ttl: answer.TTL,
-            data: answer.data,
-          });
-        }
-        return { type, source };
-      }),
+    const results = await Promise.all(
+      [...new Set(types)].map((type) => queryType(domain, type, ctx)),
     );
-
-    const source = querySources.some((query) => query.source === 'cloudflare')
-      ? 'cloudflare'
-      : 'nextdns';
-    return { domain, nxdomain, records, source, query_sources: querySources };
+    ctx.signal.throwIfAborted();
+    // Expected upstream errors compete in request order. Cancellation still rejects immediately.
+    const replies: QueryResult[] = [];
+    let firstFailure: McpError | undefined;
+    for (const result of results) {
+      if ('failure' in result) {
+        if (result.validationFailed) throw result.failure;
+        firstFailure ??= result.failure;
+      } else replies.push(result);
+    }
+    if (firstFailure) throw firstFailure;
+    const querySources = replies.map((reply) => reply.attribution);
+    return {
+      domain,
+      nxdomain: replies.some((reply) => reply.nxdomain),
+      records: collectRecords(replies),
+      source: querySources.some((query) => query.source === 'cloudflare')
+        ? 'cloudflare'
+        : 'nextdns',
+      query_sources: querySources,
+    };
   }
 
   /**
@@ -152,7 +290,7 @@ export class DohService {
       AbortSignal.timeout(getServerConfig().dohTimeoutMs),
     ]);
     const ptrCtx = { ...ctx, signal };
-    const normalize = (name: string) => name.toLowerCase().replace(/\.$/, '');
+    const evidence: { ptr_extended_errors?: ExtendedDnsError[] } = {};
     let owner = normalize(ptrName);
     let hops = 0;
     const visited = new Set([owner]);
@@ -160,13 +298,18 @@ export class DohService {
       while (true) {
         signal.throwIfAborted();
         const result = await this.lookup(owner, ['PTR'], ptrCtx);
-        if (result.nxdomain) return { ptr: null, ptr_status: 'not_found' };
+        const errors = result.query_sources[0]?.extended_errors;
+        if (errors) {
+          evidence.ptr_extended_errors ??= [];
+          for (const error of errors) evidence.ptr_extended_errors.push(error);
+        }
+        if (result.nxdomain) return { ...evidence, ptr: null, ptr_status: 'not_found' };
         let followed = false;
         while (true) {
           const ptr = result.records.find(
             (record) => record.type === 'PTR' && normalize(record.name) === owner,
           );
-          if (ptr) return { ptr: normalize(ptr.data), ptr_status: 'found' };
+          if (ptr) return { ...evidence, ptr: normalize(ptr.data), ptr_status: 'found' };
           const alias = result.records.find(
             (record) => record.type === 'CNAME' && normalize(record.name) === owner,
           );
@@ -179,12 +322,13 @@ export class DohService {
           hops++;
           followed = true;
         }
-        if (!followed) return { ptr: null, ptr_status: 'not_found' };
+        if (!followed) return { ...evidence, ptr: null, ptr_status: 'not_found' };
       }
     } catch (error) {
       ctx.signal.throwIfAborted();
       return {
         ptr: null,
+        ...evidence,
         ptr_status: 'failed',
         ptr_source_error: error instanceof Error ? error.message : String(error),
       };

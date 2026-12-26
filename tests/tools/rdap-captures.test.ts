@@ -60,6 +60,7 @@ describe('captured RDAP outcomes', () => {
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toEqual({
       ip: '192.0.2.1/24',
+      covers_query: true,
       handle: 'NET-192-0-2-0-1',
       start_address: '192.0.2.0',
       end_address: '192.0.2.255',
@@ -77,6 +78,7 @@ describe('captured RDAP outcomes', () => {
     });
     for (const value of [
       '192.0.2.1/24',
+      '**Covers Query:** Yes',
       '192.0.2.0/24',
       'Internet Assigned Numbers Authority',
       'abuse@iana.org',

@@ -17,7 +17,7 @@ import { literal } from './_literal.js';
 export const whoisLookupDomain = tool('whois_lookup_domain', {
   title: 'Domain Registration Lookup',
   description:
-    "Look up a domain's registration record — registrar, created/expiry dates, nameservers, EPP status codes, " +
+    "Look up a domain's registration record — registrar and its abuse contacts, created/expiry dates, nameservers, EPP status codes, " +
     'provider DNSSEC evidence, and public registrant organization independently of contact redaction. Uses IANA bootstrap to select ' +
     'the correct per-TLD RDAP server, returning one normalized shape regardless of TLD. When the TLD has no RDAP ' +
     'coverage, throws rdap_no_coverage. A missing registry object throws domain_not_found; ' +
@@ -30,7 +30,7 @@ export const whoisLookupDomain = tool('whois_lookup_domain', {
       .boolean()
       .default(false)
       .describe(
-        'Follow one guarded registrar RDAP referral for optional contact detail. Registry fields remain authoritative; failed detail is disclosed without discarding the registry record.',
+        'Follow one guarded registrar RDAP referral for registrant organization, country, region and redaction evidence. A failed referral preserves the registry result, including any registrar abuse contacts.',
       ),
     domain: registrationNameInput,
   }),
@@ -49,6 +49,16 @@ export const whoisLookupDomain = tool('whois_lookup_domain', {
           .string()
           .optional()
           .describe('Public registrar-reported organization, independent of contact redaction.'),
+        registrant_country: z
+          .string()
+          .optional()
+          .describe('Public registrant country code from the registrar address record.'),
+        registrant_region: z
+          .string()
+          .optional()
+          .describe(
+            'Public registrant state, province or region from the registrar address record.',
+          ),
         registrant_redacted: z
           .boolean()
           .nullable()
@@ -73,6 +83,16 @@ export const whoisLookupDomain = tool('whois_lookup_domain', {
       .optional()
       .describe('Registry handle / object identifier assigned by the registry.'),
     registrar: z.string().optional().describe('Name of the sponsoring registrar.'),
+    registrar_abuse_email: z
+      .string()
+      .optional()
+      .describe('Sponsoring registrar abuse email published by the registry.'),
+    registrar_abuse_phone: z
+      .string()
+      .optional()
+      .describe(
+        'Sponsoring registrar abuse phone published by the registry, including tel: when supplied.',
+      ),
     registrar_iana_id: z.string().optional().describe('IANA registrar ID number.'),
     created_date: z.string().optional().describe('ISO 8601 domain registration date.'),
     updated_date: z
@@ -185,6 +205,10 @@ export const whoisLookupDomain = tool('whois_lookup_domain', {
       lines.push(
         `**Registrar:** ${literal(result.registrar)}${result.registrar_iana_id ? ` (IANA #${literal(result.registrar_iana_id)})` : ''}`,
       );
+    if (result.registrar_abuse_email)
+      lines.push(`**Registrar Abuse Email:** ${literal(result.registrar_abuse_email)}`);
+    if (result.registrar_abuse_phone)
+      lines.push(`**Registrar Abuse Phone:** ${literal(result.registrar_abuse_phone)}`);
     if (result.created_date) lines.push(`**Created:** ${literal(result.created_date)}`);
     if (result.expiry_date) lines.push(`**Expires:** ${literal(result.expiry_date)}`);
     if (result.updated_date) lines.push(`**Last Updated:** ${literal(result.updated_date)}`);
@@ -208,6 +232,10 @@ export const whoisLookupDomain = tool('whois_lookup_domain', {
       if (detail.source) lines.push(`**Registrar Source:** ${literal(detail.source)}`);
       if (detail.registrant_org)
         lines.push(`**Registrar Registrant Org:** ${literal(detail.registrant_org)}`);
+      if (detail.registrant_country)
+        lines.push(`**Registrar Registrant Country:** ${literal(detail.registrant_country)}`);
+      if (detail.registrant_region)
+        lines.push(`**Registrar Registrant Region:** ${literal(detail.registrant_region)}`);
       if (detail.status === 'found')
         lines.push(
           `**Registrar Registrant Redacted:** ${detail.registrant_redacted === null ? 'Unknown' : detail.registrant_redacted ? 'Yes' : 'No'}`,
