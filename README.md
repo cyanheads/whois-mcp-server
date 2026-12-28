@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.3.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/whois-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/whois-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/whois-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.3.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/whois-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/whois-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/whois-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,12 +29,12 @@ Domain and network intelligence via RDAP and DNS-over-HTTPS. Look up domain regi
 
 | Tool | Description |
 |:-----|:------------|
-| `whois_lookup_domain` | Full domain registration record — registrar, created/expiry dates, nameservers, EPP status, DNSSEC, registrant org |
-| `whois_check_availability` | Check registry record presence; missing records do not establish registration eligibility |
-| `whois_get_dns` | DNS owner records, including service discovery, DNSSEC, DANE, and HTTPS service parameters |
-| `whois_lookup_ip` | IP or CIDR netblock, org, country, abuse contact, registration dates, and reverse DNS via RIR RDAP |
-| `whois_lookup_asn` | Resolve an ASN to its organization, abuse contact, registration dates, country, and RIR source |
-| `whois_get_dossier` | One-call domain triage — registration + DNS in parallel, normalized into a single record with factual signals |
+| `whois_lookup_domain` | Registrar, dates and last transfer, nameservers, EPP status, DNSSEC and public registrant details |
+| `whois_check_availability` | Registry record presence and status codes, including redemption and pending deletion |
+| `whois_get_dns` | DNS records with resolver evidence and failures by record type |
+| `whois_lookup_ip` | IP or CIDR allocation, reverse DNS, abuse contact and optional routing and contacts |
+| `whois_lookup_asn` | ASN registration, abuse contact and optional contacts and announced prefixes |
+| `whois_get_dossier` | Registration, DNS records, DMARC and provider hints for a hostname |
 
 The [whois-guide](./skills/whois-guide/SKILL.md) covers hostname investigations and tracing DNS addresses to registry allocations and observed origin ASNs. It ships with the plugin and is available to MCP clients as `skill://whois-guide/SKILL.md`.
 
@@ -45,8 +45,8 @@ The [whois-guide](./skills/whois-guide/SKILL.md) covers hostname investigations 
 ### `whois_lookup_domain` <sub>tool</sub>
 
 - Takes a Unicode or ASCII fully qualified domain name. Returns the ASCII `domain` and, for an IDN, `unicode_domain` as decoded display text.
-- Returns registrar, dates, nameservers, EPP status, DNSSEC, and `registrant_redacted`; DNSSEC and privacy stay `null` when the registry gives no evidence. Fails with `rdap_no_coverage`, `domain_not_found`, or `rdap_invalid_domain_response` (the response doesn't match the queried domain).
-- An exact registry miss can name a registrable parent to query next. Missing RDAP coverage points to DNS evidence, which cannot establish registration status.
+- Returns registrar, dates, nameservers, EPP status, DNSSEC and `registrant_redacted`. DNSSEC and privacy stay `null` when unknown. The registry can supply `registrant_country` and `registrant_region` independently of a referral. A missing `transfer_date` leaves the transfer history unknown.
+- An exact registry miss (`domain_not_found`) can name a registrable parent to query next. A mismatched response fails with `rdap_invalid_domain_response`. When no route exists, the tool reports `rdap_no_coverage` or `tld_not_found` if IANA’s root list confirms the suffix is absent.
 - The registry may publish `registrar_abuse_email` and `registrar_abuse_phone` for the sponsoring registrar. These require no referral.
 - `include_registrar: true` follows one registrar RDAP referral. `registrar_detail` reports `found`, `no_referral` or `failed`. A matching record can supply registrant organization, redaction evidence, `registrant_country` and `registrant_region`. This opt-in request uses `RDAP_TIMEOUT_MS`. Failure leaves registry data intact.
 
@@ -55,7 +55,8 @@ The [whois-guide](./skills/whois-guide/SKILL.md) covers hostname investigations 
 ### `whois_check_availability` <sub>tool</sub>
 
 - Takes a Unicode or ASCII fully qualified domain name and returns its ASCII form with optional decoded `unicode_domain`.
-- Returns `registration_status: registered | not_found | unknown`. `available` is `false` for a found registration and `null` otherwise, never `true`: a 404 means no record, not that the name can be registered.
+- Returns `registration_status: registered | not_found | unknown`. A found record keeps `available: false` even during redemption. A miss or unknown coverage gives `available: null`. Neither establishes eligibility.
+- Check the registry’s `status` codes together. A name in `redemption period` may be restored. `pending delete` alone signals impending removal, but it can also accompany redemption or a pending restore. [ICANN status codes](https://www.icann.org/resources/pages/epp-status-codes-2014-06-16-en).
 - Known ICANN subdomains return `non_registrable_domain` with their registrable parent.
 
 ---
@@ -63,10 +64,12 @@ The [whois-guide](./skills/whois-guide/SKILL.md) covers hostname investigations 
 ### `whois_get_dns` <sub>tool</sub>
 
 - Takes a Unicode or ASCII DNS name, including underscore owners and one terminal root dot. The ASCII lookup name is limited to 253 characters with 1–63-character labels; IDNs also return decoded `unicode_domain`.
-- Optional `types`: A, AAAA, MX, TXT, NS, CNAME, SOA, CAA, PTR, SRV, DS, DNSKEY, TLSA, HTTPS; defaults to A, AAAA, MX, TXT, NS. Record data retains the resolver's literal presentation.
+- Request any combination of A, AAAA, MX, TXT, NS, CNAME, SOA, CAA, PTR, SRV, DS, DNSKEY, TLSA and HTTPS. The default is A, AAAA, MX, TXT and NS. Values retain the resolver’s literal presentation.
+- With `types: ["PTR"]`, `domain: "1.2.3.4"` queries and returns `4.3.2.1.in-addr.arpa`. Use `whois_lookup_ip` for address details or IPv6 reverse DNS. Other domain calls reject complete IPv4 addresses.
 - Matching CNAME hops across query types appear once with the lowest observed TTL. Duplicates within a single reply remain. An NXDOMAIN can follow a valid alias chain.
 - `query_sources` identifies the answering resolver per type, including empty answers and NXDOMAIN. `dnssec_validated` mirrors its AD bit. `true` means the resolver authenticated the answer, `false` makes no such assertion and `null` means the bit was unavailable. Aggregate `source` is `cloudflare` if any query used its answer, otherwise `nextdns`.
-- CAA goes directly to NextDNS. Other types try Cloudflare first. A DNSSEC failure (untruncated SERVFAIL with EDE 6–12) skips retries on that resolver. Look for `extended_errors` on a recovered query or in `dns_response_failed` details. A failed type fails the lookup. Query types separately to diagnose multiple failures, and compare DS and DNSKEY with the registry’s `dnssec_signed`.
+- When one type fails, check `failed_queries` before interpreting an empty section. The tool keeps every successful answer and fails the call if no type answers. Consecutive TXT values with the same owner and TTL share a header and count. Multiline values stand alone.
+- CAA goes directly to NextDNS. Other types try Cloudflare first. An untruncated SERVFAIL with EDE 6–12 skips retries on that resolver. Check `extended_errors` for diagnostics even after successful fallback. On DNSSEC failure, query DS alone for the zone in the diagnostic and compare with the registry’s `dnssec_signed`. DNSKEY can fail for the same reason as the original query.
 
 ---
 
@@ -84,14 +87,23 @@ The [whois-guide](./skills/whois-guide/SKILL.md) covers hostname investigations 
 ### `whois_lookup_asn` <sub>tool</sub>
 
 - Takes an ASN from 1 to 4294967295, with an optional `AS` prefix (e.g., `AS15169`, `AS 15169`, `+15169`). Out-of-range numbers fail with `invalid_asn`.
-- Returns `name`, `org_name`, `country`, `rir`, `start_autnum`, and `end_autnum`, plus `abuse_email`, `registration_date`, and `last_changed` when the record carries them. Fails with `asn_not_found` when no record exists.
+- Returns `name`, `org_name`, `country`, `rir`, `start_autnum`, `end_autnum`, `abuse_email`, `registration_date` and `last_changed` when published. Private-use, documentation, AS_TRANS and last-block reservations return `reserved_asn`. Public misses return `asn_not_found`.
+- To list observed announcements, use `{"asn":"AS73","include_prefixes":true}`. The server keeps prefixes visible at the end of [RIPEstat’s two-week window](https://stat.ripe.net/docs/data-api/api-endpoints/announced-prefixes) with its default visibility threshold. Results sort by family (IPv4 first), address and prefix length. A snapshot may be cached for up to eight hours.
+- Pass `announced.next_offset` back as `prefix_offset` with the same ASN and option. `prefix_limit` defaults to 100 and clamps to 10,000 with a notice. `announced.total` counts the whole snapshot, including on an empty page. A failed request leaves the total null and the registration intact.
+
+#### Holder and contact evidence for both IP and ASN lookups
+
+- `org_address` belongs to the organization that supplied `org_name`. A registry `description` can help when the name is absent. Keep this free text and the postal address separate from the object’s `country`. Registro.br records identify LACNIC as their regional registry.
+- Check `abuse_email_status` and `abuse_note` before using an address. The lookup prefers a usable address without an invalid mark. If every address is marked invalid, the first is still shown with its warning.
+- Set `include_contacts: true` to see additional public points of contact from the same response. Roles, emails and phones are combined for repeated handles. ARIN validation applies to the contact. APNIC evidence applies to a specific mailbox.
 
 ---
 
 ### `whois_get_dossier` <sub>tool</sub>
 
-- Takes a Unicode or ASCII hostname and runs registration and A/MX/NS/TXT lookups in parallel. After an exact registry 404, it can try the ICANN registrable parent and identify it as `registration_domain`; DNS stays on the supplied hostname.
-- The registration subject supplies the registrar, any `registrar_abuse_email` and `registrar_abuse_phone`, domain age and privacy evidence. A failed lookup sets `rdap_source_error` or `dns_source_error` and preserves the other result. `both_legs_failed` means neither succeeded.
+- Takes a Unicode or ASCII hostname. After an exact registry 404 it can try the ICANN registrable parent identified by `registration_domain`. The registration subject supplies registrar and abuse contacts, dates including any reported transfer, age and privacy evidence.
+- The base DNS queries (A, MX, NS and TXT) use the supplied name. Read `dns_failed_queries` for individual failures. `dns_source_error` indicates that all base queries failed. An RDAP failure sets `rdap_source_error`. Two failed legs yield `both_legs_failed`.
+- A separate TXT lookup checks `_dmarc.<hostname>`. After a successful answer without a matching record, it tries the ICANN registrable parent once if different. `dmarc_domain` identifies the subject supplying `dmarc_records`. An empty list means no match in those checks. A failed check omits the list and names the failed query. This limited search cannot establish effective mail policy.
 - Follow CNAME hops in `aliases`. Match each answer by index to its owner in `record_owners`. For example, `record_owners.MX[0]` owns `mx_records[0]`. `query_sources` carries the same resolver evidence as `whois_get_dns`.
 - NS and MX provider hints belong to the first answer owner of each type. Unrecognized targets use the registrable label, including under suffixes such as `co.uk`. A null MX (`0 .`) means its owner accepts no mail.
 
@@ -101,19 +113,13 @@ The [whois-guide](./skills/whois-guide/SKILL.md) covers hostname investigations 
 
 Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): stdio and Streamable HTTP transports, pluggable auth (`none` / `jwt` / `oauth`), swappable storage (`in-memory`, `filesystem`, `Supabase`, `Cloudflare KV/R2/D1`), structured logging with optional OpenTelemetry tracing.
 
-RDAP / DNS-specific:
+### Registration coverage
 
-- RDAP over HTTPS — no port-43 TCP dependency
-- IANA bootstrap auto-selection — correct registry RDAP server picked per TLD, RIR, or ASN range; bootstrap JSON cached in-memory for 24h
-- DNS-over-HTTPS via Cloudflare and NextDNS — dual-provider with per-type routing (NextDNS for CAA; Cloudflare for all others) and automatic fallback
-- No API keys required — all sources (IANA, registry RDAP endpoints, RIR RDAP, Cloudflare DoH, NextDNS DoH, optional RIPEstat Network Info) are public and keyless
+The server uses HTTPS RDAP and caches the public IANA bootstrap documents for 24 hours. `rdap_route` identifies an IANA route (`iana`) or a direct registry route (`registry`). Only a successful bootstrap lookup without a matching route permits a direct choice for `.af`, `.aw`, `.ch`, `.ci`, `.co`, `.de`, `.ga`, `.gl`, `.ki`, `.kn`, `.li`, `.mz`, `.sb`, `.so` and `.td`.
 
-Agent-friendly output:
+Without a route, availability and dossier report `rdap_coverage: false`. A `coverage_note` can identify an absent suffix or point to the registry. DNS alone cannot establish registration. Treat missing privacy evidence as unknown.
 
-- Coverage signaled two ways — `rdap_coverage: false` returned as data by `whois_check_availability` and `whois_get_dossier`, while `whois_lookup_domain` throws `rdap_no_coverage` for the same case
-- Privacy redaction is `true` when the registry shows it and `null` when there's no evidence
-- Partial dossiers name the failed source in `rdap_source_error` or `dns_source_error` and retain the other result.
-- Factual signals, not scores — `age_days`, `privacy_redacted`, `ns_provider`, `mx_provider` are real data, not synthesized risk scores
+Use registries for individual lookups and observe each operator’s terms, including [DENIC’s terms for .de](https://www.denic.de/en/legal-notice-and-terms-of-use/). A registry that explicitly reports an exhausted query allowance in a 403 returns `registry_rate_limited`. Wait before querying that registry again.
 
 ---
 
@@ -182,7 +188,7 @@ MCP_TRANSPORT_TYPE=http MCP_HTTP_PORT=3010 bun run start:http
 
 ### Prerequisites
 
-- [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+- [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 - No API keys required — all data sources are public.
 
 ### Installation

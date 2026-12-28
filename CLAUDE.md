@@ -2,9 +2,9 @@
 
 **Server:** whois-mcp-server
 **Version:** 0.3.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -64,7 +64,7 @@ export const whoisLookupDomain = tool('whois_lookup_domain', {
   }),
   errors: [
     { reason: 'rdap_no_coverage', code: JsonRpcErrorCode.NotFound,
-      when: 'TLD has no RDAP server in IANA bootstrap',
+      when: 'No IANA or direct registry route is available and the TLD is not known to be absent',
       recovery: 'Use whois_get_dns for DNS evidence; it cannot establish registration status.' },
     { reason: 'domain_not_found', code: JsonRpcErrorCode.NotFound,
       when: 'RDAP returned 404 — no registry object found',
@@ -220,12 +220,16 @@ src/
   services/
     rdap/
       rdap-service.ts                   # RDAP client — IANA bootstrap + domain/IP/ASN lookup
+      domain-coverage.ts                # Direct routes and root-zone evidence after a bootstrap miss
+      fetch-rdap.ts                     # Primary registry requests and retry classification
       types.ts                          # RDAP domain/IP/ASN normalized types
     doh/
       doh-service.ts                    # DNS-over-HTTPS client — Cloudflare primary, NextDNS fallback
+      dmarc.ts                          # Exact and ICANN-parent TXT discovery for dossiers
       types.ts                          # DoH record types
     routing/
       routing-service.ts               # Optional RIPEstat RIS routing observations
+      announced-prefixes.ts             # Validated ASN announcement snapshots and pages
   mcp-server/
     tools/definitions/
       whois-lookup-domain.tool.ts       # Domain registration record via RDAP
@@ -244,9 +248,17 @@ src/
 
 Registry object absence never establishes registration eligibility. `whois_check_availability` reports `registration_status: registered | not_found | unknown`, with `available: false` only for a found record and null otherwise. Its ICANN-only suffix recognition rejects known subdomains without silently querying their parent; private suffixes do not create registry boundaries. Exact domain lookup and dossier preserve valid exact RDAP records below an inferred parent. Only an exact 404 permits a dossier parent fallback, attributed as `registration_domain` while DNS stays on `domain`; exact lookup instead names the parent as a next query. No-coverage recovery offers DNS evidence without asserting registration status.
 
-Registrant org comes from jCard `org`. Personal `fn` is not organization data. Explicit registrant redaction and missing evidence yield true and null respectively. Preserve public org independently. DNSSEC preserves provider `delegationSigned`, with missing evidence null. The registry supplies the sponsoring registrar’s nested abuse contact. Only `include_registrar` can add public registrant country or region to nested `registrar_detail`. Keep the single referral, no retries or recursion, five guarded redirects and one total RDAP deadline. Destination checks are best-effort against DNS rebinding.
+Prefer IANA over verified direct registry routes. Use the directory only on a successful bootstrap miss. Preserve `rdap_route` even on covered misses. Unrouted names use the checked root list and optional operator record. Only a confirmed root absence can produce `tld_not_found`. If auxiliary reads fail, keep the no-coverage result and leave the cause unknown. Include published status codes on registered availability results without predicting a deletion date. A 403 explicitly citing exhausted queries is `registry_rate_limited` and takes no retry.
+
+Registrant org comes from jCard `org`. Personal `fn` is not organization data. Explicit registrant redaction and missing evidence yield true and null respectively. Preserve public org independently. DNSSEC preserves provider `delegationSigned`, with missing evidence null. The registry supplies the sponsoring registrar’s nested abuse contact. Only `include_registrar` can add public registrant country or region to nested `registrar_detail`. Keep the single referral, no retries or recursion, up to 20 guarded redirects and one total RDAP deadline. Destination checks are best-effort against DNS rebinding.
+
+Top-level `registrant_country` and `registrant_region` come from the registry only. Never combine them with a second address or with referral data. In lookup and dossier, preserve the latest valid top-level `transfer` timestamp as `transfer_date`.
 
 DNS owner syntax permits underscores and one normalized root dot. SRV, DS, DNSKEY, TLSA and HTTPS use the Cloudflare-first/NextDNS-fallback path with literal RDATA. Failure RCODEs and truncated replies never become empty successes. CAA never repeats NextDNS as fallback. Cancellation starts no further requests. Keep TXT values in complete literal fences. Preserve resolver AD and Extended DNS Error evidence separately from registry signing. Coalesce CNAMEs across requested types using the minimum observed TTL, preserving within-reply duplicates. In a dossier, align `record_owners` with each value array, including TXT duplicates, and attribute hints to the first NS and MX owners.
+
+Report answered types alongside named failures. Keep `query_sources` limited to answers. An all-failed DNS lookup retains the most relevant failure, prioritizing DNSSEC evidence. Group adjacent single-line TXT values only when the exact owner and any displayed TTL agree. A count and literal fence must preserve order, whitespace and duplicates.
+
+Query DMARC separately from the four base dossier types. A successful miss permits a single ICANN-parent attempt. Keep `dmarc_domain` independent of the registration subject. Failure omits `dmarc_records` and identifies the failed TXT owner. Never let a DMARC result determine the base NXDOMAIN flag or rescue two failed legs.
 
 PTR selects only reachable owner-matched records and allows five aliases under one DNS deadline. Preserve found/not_found/failed status and diagnostics. IP output retains all ordered `cidrs`, with scalar `cidr` only for one component. A missing IANA route is non-retryable `ip_no_rdap_route`. Bootstrap fetch failure stays operational. Keep RDAP, PTR and routing on the supplied address. For CIDR coverage compare the full prefix with registration bounds and preserve unknown coverage as null.
 
@@ -254,9 +266,13 @@ Primary domain objects must carry matching identity (case/IDNA equivalent), reje
 
 `whois_lookup_ip` optionally accepts `include_routing: true`: one RIPEstat Network Info request, after successful primary RDAP and parallel with PTR, under one fixed 3000 ms deadline covering headers and body, with no retries or ASN-detail fan-out. Nested routing is separately attributed RIS eight-hour-dump observation, never registry ownership; found, empty and failed outcomes remain distinct. Omitted/false adds no routing request. Optional failure retains primary data; cancellation propagates.
 
-Domain tools share strict IDNA normalization, returning ASCII `domain` and optional `unicode_domain` as decoded display. Validate converted label/name lengths and every supplied registry identity; URL syntax must never become a matching name through truncation. Preserve DNS's separate underscore/root-dot/case behavior and valid numeric-label spellings. Serialized patterns remain useful lexical gates; normalization failures are `InvalidParams`/`invalid_arguments`. IP/ASN semantic parsing and exclusions retain typed reasons. Preserve existing ASN whitespace/plus/zero-padding and CIDR padding without arbitrary input ceilings. See `docs/design.md` for the domain decisions.
+`whois_lookup_asn` rejects private, documentation, AS_TRANS and last-AS reservations before lookup. Keep AS112 and the complete decimal grammar. `include_prefixes` requests a separate RIPEstat inventory. Page only after selecting intervals visible at query end and sorting by family, address and prefix length. Cache successful snapshots for up to eight hours. Keep a failed observation’s total null.
+
+Domain tools share strict IDNA normalization, returning ASCII `domain` and optional `unicode_domain` as decoded display. Validate converted label/name lengths and every supplied registry identity; URL syntax must never become a matching name through truncation. Preserve DNS's separate underscore/root-dot/case behavior and valid numeric-label spellings. Serialized patterns remain useful lexical gates; normalization failures are `InvalidParams`/`invalid_arguments`. IP/ASN semantic parsing and exclusions retain typed reasons. Preserve existing ASN whitespace/plus/zero-padding and CIDR padding without arbitrary input ceilings. See `docs/design.md` for the domain decisions. After normalization, only `whois_get_dns` with PTR alone accepts complete IPv4 addresses as domain arguments. Convert them to reverse owners. Preserve every other numeric name.
 
 RIPE IP/ASN `org_name` comes from a direct organization registrant, never a maintainer or a nested contact's organization. Other RIR organization extraction stays compatible. ASN abuse contacts may be nested; IP/ASN `registration_date` and `last_changed` use top-level object events and preserve provider timestamps. Missing evidence is omitted. Supplied two-letter country codes are uppercase. Dossier NS/MX inference retains first-record selection, with an ICANN registrable-label fallback.
+
+Use whole-label RIR matching including Registro.br under LACNIC. Keep registry description, holder address and object country distinct. Prefer usable abuse mailboxes without an invalid mark. Tie APNIC validation evidence to its mailbox and ARIN evidence to its contact. Return additional points of contact only on opt-in, merging repeated handles in provider order.
 
 ## Naming
 
@@ -335,7 +351,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |

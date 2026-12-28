@@ -1,6 +1,6 @@
 # whois-mcp-server - Directory Structure
 
-Generated on: 2026-12-25 23:43:32
+Generated on: 2026-12-28 03:08:02
 
 ```text
 whois-mcp-server/
@@ -135,7 +135,6 @@ whois-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -154,6 +153,7 @@ whois-mcp-server/
 │   │           ├── _fqdn.ts
 │   │           ├── _literal.ts
 │   │           ├── _query-sources.ts
+│   │           ├── _rir.ts
 │   │           ├── whois-check-availability.tool.ts
 │   │           ├── whois-get-dns.tool.ts
 │   │           ├── whois-get-dossier.tool.ts
@@ -162,15 +162,21 @@ whois-mcp-server/
 │   │           └── whois-lookup-ip.tool.ts
 │   ├── services/
 │   │   ├── doh/
+│   │   │   ├── dmarc.ts
 │   │   │   ├── doh-service.ts
 │   │   │   └── types.ts
 │   │   ├── rdap/
+│   │   │   ├── domain-coverage.ts
+│   │   │   ├── fetch-rdap.ts
 │   │   │   ├── query-coverage.ts
 │   │   │   ├── rdap-entities.ts
 │   │   │   ├── rdap-service.ts
+│   │   │   ├── rir-evidence.ts
 │   │   │   └── types.ts
-│   │   └── routing/
-│   │       └── routing-service.ts
+│   │   ├── routing/
+│   │   │   ├── announced-prefixes.ts
+│   │   │   └── routing-service.ts
+│   │   └── http-recovery.ts
 │   ├── app.ts
 │   ├── domain-name.ts
 │   └── index.ts
@@ -193,6 +199,8 @@ whois-mcp-server/
 │   │   ├── rdap-service.test.ts
 │   │   └── routing-service.test.ts
 │   ├── tools/
+│   │   ├── dns-contracts.test.ts
+│   │   ├── domain-registration.test.ts
 │   │   ├── dossier-contracts.test.ts
 │   │   ├── framework-adoption.test.ts
 │   │   ├── lookup-contracts.test.ts
@@ -200,6 +208,7 @@ whois-mcp-server/
 │   │   ├── provider-rendering.test.ts
 │   │   ├── rdap-captures.test.ts
 │   │   ├── rdap-evidence.test.ts
+│   │   ├── rir-contracts.test.ts
 │   │   ├── routing-contracts.test.ts
 │   │   ├── whois-check-availability.tool.test.ts
 │   │   ├── whois-get-dns.tool.test.ts
