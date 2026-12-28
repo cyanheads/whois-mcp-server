@@ -4,7 +4,7 @@
 # This stage installs all dependencies (including dev), builds the TypeScript
 # source code into JavaScript, and prepares the production assets.
 # ==============================================================================
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.4 AS build
+FROM --platform=$BUILDPLATFORM oven/bun:1.5.0 AS build
 
 WORKDIR /usr/src/app
 
@@ -30,7 +30,7 @@ RUN bun run build
 # Run the scanner and OTel installer natively, cross-installing dependencies for
 # the target architecture. Only node_modules enters the production image.
 # ==============================================================================
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.4 AS deps
+FROM --platform=$BUILDPLATFORM oven/bun:1.5.0 AS deps
 
 WORKDIR /usr/src/app
 
@@ -50,18 +50,15 @@ RUN case "$TARGETARCH" in \
 
 RUN --mount=type=cache,target=/root/.bun/install/cache \
     bun install --production --omit=peer --frozen-lockfile --ignore-scripts \
-      --os="$TARGETOS" --cpu="$(cat .bun-cpu)"
+      --os="$TARGETOS" --cpu="$(cat .bun-cpu)" --libc=glibc
 
 # Read the OTel package list and ranges from the installed framework.
 COPY scripts/install-otel.ts ./scripts/
 ARG OTEL_ENABLED=true
 RUN --mount=type=cache,target=/root/.bun/install/cache \
     if [ "$OTEL_ENABLED" = "true" ]; then \
-      bun scripts/install-otel.ts --os="$TARGETOS" --cpu="$(cat .bun-cpu)"; \
+      bun scripts/install-otel.ts --os="$TARGETOS" --cpu="$(cat .bun-cpu)" --libc=glibc; \
     fi
-
-COPY scripts/prune-musl-packages.ts ./scripts/
-RUN bun scripts/prune-musl-packages.ts
 
 RUN rm -rf node_modules/@socketsecurity/bun-security-scanner
 
@@ -73,21 +70,13 @@ RUN rm -rf node_modules/@socketsecurity/bun-security-scanner
 # application. It uses a slim base image and only includes production
 # dependencies and build artifacts.
 # ==============================================================================
-FROM oven/bun:1.4.4-slim AS production
+FROM oven/bun:1.5.0-slim AS production
 
 WORKDIR /usr/src/app
 
 # Set the environment to production for performance and to ensure only
 # production dependencies are installed.
 ENV NODE_ENV=production
-
-# OCI image metadata (https://github.com/opencontainers/image-spec/blob/main/annotations.md)
-ARG APP_VERSION
-LABEL org.opencontainers.image.title="whois-mcp-server"
-LABEL org.opencontainers.image.description="Look up domain registration, check registry record status, fetch DNS records, and resolve IPs and ASNs over RDAP and DNS-over-HTTPS via MCP. STDIO or Streamable HTTP."
-LABEL org.opencontainers.image.source="https://github.com/cyanheads/whois-mcp-server"
-LABEL org.opencontainers.image.licenses="Apache-2.0"
-LABEL org.opencontainers.image.version="${APP_VERSION}"
 
 # Keep the original manifest; the deps-stage OTel install rewrites its copy.
 COPY package.json ./
@@ -124,6 +113,19 @@ EXPOSE ${MCP_HTTP_PORT}
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD bun -e "fetch('http://localhost:' + (process.env.MCP_HTTP_PORT || 3010) + '/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+# Override the Bun image labels after the last RUN so release metadata preserves cached layers.
+ARG APP_VERSION
+ARG BUILD_DATE
+ARG VCS_REF
+LABEL org.opencontainers.image.title="whois-mcp-server"
+LABEL org.opencontainers.image.description="Look up domain registration, check registry record status, fetch DNS records, and resolve IPs and ASNs over RDAP and DNS-over-HTTPS via MCP. STDIO or Streamable HTTP."
+LABEL org.opencontainers.image.source="https://github.com/cyanheads/whois-mcp-server"
+LABEL org.opencontainers.image.url="https://github.com/cyanheads/whois-mcp-server"
+LABEL org.opencontainers.image.licenses="Apache-2.0"
+LABEL org.opencontainers.image.version="${APP_VERSION}"
+LABEL org.opencontainers.image.created="${BUILD_DATE}"
+LABEL org.opencontainers.image.revision="${VCS_REF}"
 
 # The command to start the server
 CMD ["bun", "run", "dist/index.js"]
