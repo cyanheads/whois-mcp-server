@@ -6,7 +6,8 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { parse } from 'tldts';
-import { getDohService } from '@/services/doh/doh-service.js';
+import { lookupDmarc } from '@/services/doh/dmarc.js';
+import { DnsLookupFailure, getDohService } from '@/services/doh/doh-service.js';
 import type { NormalizedDnsRecord } from '@/services/doh/types.js';
 import {
   getRdapService,
@@ -15,8 +16,13 @@ import {
 } from '@/services/rdap/rdap-service.js';
 import type { NormalizedDomain } from '@/services/rdap/types.js';
 import { registrationNameInput, requireDomainName, unicodeDomainOutput } from './_fqdn.js';
-import { fencedLiteral, literal } from './_literal.js';
-import { formatQuerySources, querySourcesSchema } from './_query-sources.js';
+import { fencedLiteral, formatTxt, literal } from './_literal.js';
+import {
+  failedQueriesSchema,
+  formatFailedQueries,
+  formatQuerySources,
+  querySourcesSchema,
+} from './_query-sources.js';
 
 /** Infer NS provider from the first NS record data (e.g., ns1.cloudflare.com → cloudflare) */
 function inferNsProvider(nsRecords: NormalizedDnsRecord[]): string | undefined {
@@ -92,7 +98,7 @@ function ageDaysFromCreated(createdDate: string | undefined): number | undefined
 export const whoisGetDossier = tool('whois_get_dossier', {
   title: 'Domain Dossier',
   description:
-    'Fetch the exact registration record and query A, MX, NS and TXT in parallel. After an exact registry 404, check the ICANN registrable parent when known and identify it as registration_domain. DNS queries use the supplied name. Follow aliases and check record_owners before attributing answers or inferred NS and mail providers. Includes registrar, domain age and privacy evidence. A failed source leaves partial results when the other succeeds. Use whois_lookup_domain for full registration details or whois_get_dns for additional record types.',
+    'Fetch exact registration and query A, MX, NS and TXT in parallel for the supplied hostname. After an exact registry 404, check the ICANN registrable parent when known and identify it as registration_domain. Check aliases and record_owners before attributing answers or NS and mail provider hints. Check dns_failed_queries before interpreting empty arrays. DMARC checks the supplied name and, after absence, its registrable parent without determining effective policy. Includes registrar, domain age and privacy evidence. A failed source leaves partial results when the other succeeds. Use whois_lookup_domain for full registration details or whois_get_dns for additional types.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -110,6 +116,20 @@ export const whoisGetDossier = tool('whois_get_dossier', {
       ),
 
     // Registration section
+    rdap_route: z
+      .enum(['iana', 'registry'])
+      .optional()
+      .describe('Route from the IANA bootstrap or the registry directory.'),
+    coverage_note: z
+      .string()
+      .optional()
+      .describe('IANA root or operator evidence when no RDAP route is known.'),
+    transfer_date: z
+      .string()
+      .optional()
+      .describe(
+        'Latest registry transfer timestamp for the registration subject. Absence proves nothing about prior transfers.',
+      ),
     rdap_coverage: z
       .boolean()
       .nullable()
@@ -155,7 +175,22 @@ export const whoisGetDossier = tool('whois_get_dossier', {
       .describe('Authoritative nameservers. Empty when RDAP leg failed.'),
 
     // DNS section
-    query_sources: querySourcesSchema.optional(),
+    query_sources: querySourcesSchema
+      .optional()
+      .describe(
+        'One entry per answered A, MX, NS or TXT query for the supplied hostname, in request order. Excludes DMARC.',
+      ),
+    dns_failed_queries: failedQueriesSchema,
+    dmarc_domain: z
+      .string()
+      .optional()
+      .describe(
+        'Exact or ICANN parent domain queried for matching _dmarc TXT, including answers via aliases.',
+      ),
+    dmarc_records: z
+      .array(z.string())
+      .optional()
+      .describe('Raw DMARC TXT matches in order. Empty on successful absence, omitted on failure.'),
     aliases: z
       .array(
         z
@@ -167,7 +202,7 @@ export const whoisGetDossier = tool('whois_get_dossier', {
       )
       .optional()
       .describe(
-        'CNAME hops across the four queries, including those preceding NXDOMAIN. Omitted on DNS failure.',
+        'CNAME hops from answered A, MX, NS and TXT queries, including those preceding NXDOMAIN. Omitted when all four fail.',
       ),
     record_owners: z
       .object({
@@ -178,7 +213,7 @@ export const whoisGetDossier = tool('whois_get_dossier', {
       })
       .optional()
       .describe(
-        'Match each answer to its owner by index within the record type. Omitted on DNS failure.',
+        'Match each base answer to its owner by index within the record type. Omitted when all four base queries fail.',
       ),
     a_records: z
       .array(z.string())
@@ -202,7 +237,7 @@ export const whoisGetDossier = tool('whois_get_dossier', {
       .boolean()
       .nullable()
       .describe(
-        'True when at least one DNS query returned NXDOMAIN for its terminal name. Null when DNS failed.',
+        'True when an A, MX, NS or TXT query for the supplied hostname returned NXDOMAIN for its terminal name. Excludes DMARC. Null when all four fail.',
       ),
 
     // Inferred signals
@@ -227,7 +262,9 @@ export const whoisGetDossier = tool('whois_get_dossier', {
     dns_source_error: z
       .string()
       .optional()
-      .describe('Error message from the DNS leg when it failed. Omitted on success.'),
+      .describe(
+        'Failure of all four base DNS queries. Check dns_failed_queries for individual failures.',
+      ),
   }),
 
   errors: [
@@ -247,9 +284,10 @@ export const whoisGetDossier = tool('whois_get_dossier', {
 
     const rdap = getRdapService();
     let registrationDomain: string | undefined;
-    // Parent fallback shares a total budget; exact lookup retains its configured deadline.
+    // Only a parent request uses the remaining budget. Preserve completed exact evidence.
     const rdapCtx = { ...ctx, signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(45_000)]) };
-    const [rdapSettled, dnsSettled] = await Promise.allSettled([
+    const deadline = AbortSignal.timeout(48_000);
+    const [rdapSettled, dnsSettled, discovery] = await Promise.allSettled([
       rdap.lookupDomain(normalized.domain, ctx).catch((error: unknown) => {
         ctx.signal.throwIfAborted();
         if (!isDomainNotFound(error)) throw error;
@@ -258,14 +296,38 @@ export const whoisGetDossier = tool('whois_get_dossier', {
         registrationDomain = parent;
         return rdap.lookupDomain(parent, rdapCtx);
       }),
-      getDohService().lookup(normalized.domain, ['A', 'MX', 'NS', 'TXT'], ctx),
+      getDohService().lookup(normalized.domain, ['A', 'MX', 'NS', 'TXT'], ctx, deadline),
+      lookupDmarc(domain, ctx, deadline),
     ]);
     ctx.signal.throwIfAborted();
 
     const rdapOk = rdapSettled.status === 'fulfilled';
     const dnsOk = dnsSettled.status === 'fulfilled';
+    if (discovery.status === 'rejected') throw discovery.reason;
+    if (
+      !dnsOk &&
+      dnsSettled.reason instanceof McpError &&
+      (dnsSettled.reason.data?.reason === 'invalid_arguments' ||
+        dnsSettled.reason.code === JsonRpcErrorCode.RequestCancelled)
+    )
+      throw dnsSettled.reason;
+    const dmarc = discovery.value;
+    const failedQueries = dnsOk
+      ? (dnsSettled.value.failed_queries ?? [])
+      : dnsSettled.reason instanceof DnsLookupFailure
+        ? dnsSettled.reason.failures
+        : [];
+    const failures = 'failures' in dmarc ? [...failedQueries, ...dmarc.failures] : failedQueries;
+    const failedTypes = new Set(failedQueries.map((query) => query.type));
     // A missing registry object is data, not a failed RDAP leg.
     const rdapNotFound = rdapSettled.status === 'rejected' && isDomainNotFound(rdapSettled.reason);
+    const route = rdapOk
+      ? rdapSettled.value.rdap_route
+      : rdapSettled.reason instanceof McpError
+        ? rdapSettled.reason.data?.rdap_route
+        : undefined;
+    const routed: Pick<NormalizedDomain, 'rdap_route'> =
+      route === 'iana' || route === 'registry' ? { rdap_route: route } : {};
 
     if (!rdapOk && !rdapNotFound && !dnsOk) {
       const rdapError = String(rdapSettled.reason);
@@ -276,6 +338,7 @@ export const whoisGetDossier = tool('whois_get_dossier', {
         `RDAP lookup for "${registrationDomain ?? domain}" failed. ${rdapError}\nDNS lookup for "${domain}" failed. ${dnsError}`,
         {
           ...(registrationDomain ? { registration_domain: registrationDomain } : {}),
+          ...routed,
           rdap_error: rdapError,
           dns_error: dnsError,
           ...(dnsData?.retryable === false ? { retryable: false, recovery: dnsData.recovery } : {}),
@@ -334,6 +397,9 @@ export const whoisGetDossier = tool('whois_get_dossier', {
       ...normalized,
       domain,
       ...(registrationDomain ? { registration_domain: registrationDomain } : {}),
+      ...routed,
+      ...(reg?.coverage_note && { coverage_note: reg.coverage_note }),
+      ...(reg?.transfer_date && { transfer_date: reg.transfer_date }),
       // RDAP 404 proves coverage, but only establishes registry-record absence.
       rdap_coverage: rdapNotFound ? true : rdapOk ? (reg?.rdap_coverage ?? null) : null,
       registered,
@@ -347,6 +413,8 @@ export const whoisGetDossier = tool('whois_get_dossier', {
       privacy_redacted: rdapOk ? (reg?.registrant_redacted ?? null) : null,
       status: reg?.status ?? [],
       nameservers: reg?.nameservers ?? [],
+      ...('dmarc_records' in dmarc ? dmarc : {}),
+      ...(failures.length ? { dns_failed_queries: failures } : {}),
       ...(dnsOk
         ? {
             query_sources: dnsSettled.value.query_sources,
@@ -364,8 +432,8 @@ export const whoisGetDossier = tool('whois_get_dossier', {
       ns_records: NS.map((r) => r.data.replace(/\.$/, '')),
       txt_records: TXT.map((r) => r.data),
       dns_nxdomain: dnsNxdomain,
-      ns_provider: inferNsProvider(NS) ?? null,
-      mx_provider: inferMxProvider(MX) ?? null,
+      ns_provider: failedTypes.has('NS') ? null : (inferNsProvider(NS) ?? null),
+      mx_provider: failedTypes.has('MX') ? null : (inferMxProvider(MX) ?? null),
       ...(rdapSourceError ? { rdap_source_error: rdapSourceError } : {}),
       ...(dnsSourceError ? { dns_source_error: dnsSourceError } : {}),
     };
@@ -383,10 +451,13 @@ export const whoisGetDossier = tool('whois_get_dossier', {
     lines.push(
       `**Registered (RDAP record):** ${result.registered === true ? 'Found' : result.registered === false ? 'Not found' : 'Unknown'}`,
     );
+    if (result.rdap_route) lines.push(`**RDAP Route:** ${result.rdap_route}`);
+    if (result.coverage_note) lines.push(`**Coverage Note:** ${literal(result.coverage_note)}`);
+    if (result.transfer_date) lines.push(`**Registry Transfer:** ${literal(result.transfer_date)}`);
     if (result.rdap_coverage === null) {
       lines.push(`**RDAP:** Failed`);
     } else if (!result.rdap_coverage) {
-      lines.push('**RDAP Coverage:** None — TLD has no RDAP server');
+      lines.push('**RDAP Coverage:** None — no known server for this TLD');
     } else {
       if (result.created_date) lines.push(`**Created:** ${literal(result.created_date)}`);
       if (result.expiry_date) lines.push(`**Expires:** ${literal(result.expiry_date)}`);
@@ -416,6 +487,7 @@ export const whoisGetDossier = tool('whois_get_dossier', {
     // DNS section
     lines.push('\n## DNS');
     if (result.query_sources) lines.push(formatQuerySources(result.query_sources));
+    if (result.dns_failed_queries) lines.push(...formatFailedQueries(result.dns_failed_queries));
     if (result.dns_source_error) {
       lines.push(`**DNS:** Failed — ${literal(result.dns_source_error)}`);
     } else if (result.dns_nxdomain) {
@@ -439,19 +511,27 @@ export const whoisGetDossier = tool('whois_get_dossier', {
           lines.push(`**Null MX:** ${literal(owner)} explicitly accepts no mail.`);
       }
     }
-    for (const [index, value] of result.txt_records.entries()) {
-      const owner = owners?.TXT[index];
-      lines.push(owner === undefined ? '**TXT:**' : `**TXT:** ${literal(owner)}`);
-      lines.push(fencedLiteral(value));
+    lines.push(
+      ...formatTxt(result.txt_records.map((data, index) => ({ data, name: owners?.TXT[index] }))),
+    );
+    if (result.dmarc_records) {
+      lines.push(
+        result.dmarc_domain
+          ? `**DMARC:** ${literal(result.dmarc_domain)}`
+          : '**DMARC:** No matching TXT at the queried names.',
+      );
+      for (const value of result.dmarc_records) lines.push(fencedLiteral(value));
     }
 
     // Inferred signals
     lines.push('\n## Signals');
+    const mailUnknown =
+      result.dns_source_error || result.dns_failed_queries?.some((query) => query.type === 'MX');
     lines.push(
       `**NS Provider:** ${literal(result.ns_provider ?? 'Unknown')}${ownerLabel(owners?.NS[0])}`,
     );
     lines.push(
-      `**Mail Provider:** ${literal(result.mx_provider ?? 'None / Unknown')}${ownerLabel(owners?.MX[0])}`,
+      `**Mail Provider:** ${literal(result.mx_provider ?? (mailUnknown ? 'Unknown' : 'None / Unknown'))}${ownerLabel(owners?.MX[0])}`,
     );
 
     return [{ type: 'text', text: lines.join('\n') }];

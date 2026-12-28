@@ -103,7 +103,7 @@ describe('dossier DNS ownership', () => {
     expect(textOf(result)).toContain('**NS Provider:** Cloudflare');
     expect(
       http.calls.filter(({ request }) => new URL(request.url).searchParams.has('type')),
-    ).toHaveLength(4);
+    ).toHaveLength(5);
     expect(result.structuredContent).toMatchObject({
       aliases: [{ name: 'example.com', target: 'alias.example.net.' }],
       record_owners: { NS: ['alias.example.net', 'alias.example.net'], A: [], MX: [], TXT: [] },
@@ -157,8 +157,8 @@ describe('dossier DNS ownership', () => {
     expect(text).toContain('**CNAME:** edge.example.net → mail.example.org.');
     expect(text).toContain('**A:** 192.0.2.1 (owner web.example.org)');
     expect(text).toContain('**Null MX:** mail.example.org. explicitly accepts no mail.');
-    expect(text).toContain('**TXT:** TXT.example.org.\n```\na`b\n```');
-    expect(text).toContain('**TXT:** other.example.net\n```\na`b\n```');
+    expect(text).toContain('**TXT:** TXT.example.org. | values: 1\n```\na`b\n```');
+    expect(text).toContain('**TXT:** other.example.net | values: 1\n```\na`b\n```');
   });
 
   it('attributes validation to the answering resolver while retaining the primary DNS failure', async () => {
@@ -251,7 +251,7 @@ describe('dossier DNS ownership', () => {
     });
     expect(textOf(result)).toContain('**Registrar Abuse Email:** abuse@example.net');
     expect(textOf(result)).toContain('**Registrar Abuse Phone:** tel:+1.5550100');
-    expect(http.calls).toHaveLength(7);
+    expect(http.calls).toHaveLength(9);
   });
 });
 
@@ -412,10 +412,6 @@ describe('dossier registration subject (#35)', () => {
   ] as const)('separates DNS on %s from RDAP on %s', async (domain, parent, registered) => {
     http = upstream({
       dnsSuffixes: ['com', 'io'],
-      dns: (_type, url) => {
-        expect(url.searchParams.get('name')).toBe(domain);
-        return Response.json({ Status: 0 });
-      },
       rdap: (url) =>
         registered && url.pathname === `/domain/${parent}`
           ? Response.json({ ldhName: parent })
@@ -430,6 +426,17 @@ describe('dossier registration subject (#35)', () => {
       dns_nxdomain: false,
     });
     expect(rdapPaths()).toEqual([`/domain/${domain}`, `/domain/${parent}`]);
+    const queries = http.calls
+      .map(({ request }) => new URL(request.url).searchParams)
+      .filter((params) => params.has('type'));
+    expect(queries.map((params) => [params.get('name'), params.get('type')])).toEqual([
+      [domain, 'A'],
+      [domain, 'MX'],
+      [domain, 'NS'],
+      [domain, 'TXT'],
+      [`_dmarc.${domain}`, 'TXT'],
+      [`_dmarc.${parent}`, 'TXT'],
+    ]);
     expect(textOf(result)).toContain(`**Registration Domain:** ${parent}`);
     expect(textOf(result)).toContain(registered ? 'record):** Found' : 'record):** Not found');
   });
@@ -536,9 +543,12 @@ describe('TXT regression #8', () => {
       expect(result.isError).not.toBe(true);
       expect(result.structuredContent).toMatchObject({ txt_records: values });
       const text = textOf(result);
-      const rendered = Array.from(
-        text.matchAll(/^(`{3,})\n([\s\S]*?)\n\1$/gm),
-        (match) => match[2],
+      const rendered = [...text.matchAll(/values: (\d+)\n(`{3,})\n([\s\S]*?)\n\2$/gm)].flatMap(
+        ([, size, , body]) => {
+          const records = size === '1' ? [body] : body?.split('\n');
+          expect(records).toHaveLength(Number(size));
+          return records;
+        },
       );
       expect(rendered).toEqual(values);
     },

@@ -169,3 +169,167 @@ describe('optional routing characterization', () => {
     expect(http.calls).toHaveLength(3);
   });
 });
+
+describe('ASN routing boundaries', () => {
+  it.each([1, 112, 23455, 23457, 64495, 65552, 4199999999])(
+    'keeps public AS%i eligible',
+    async (n) => {
+      http = upstream();
+      const result = await runToolContract(whoisLookupAsn, { asn: ` as +000${n}\n` });
+      expect(result.structuredContent).toMatchObject({ asn: `AS${n}`, rir: 'ARIN' });
+      expect(result.structuredContent).not.toHaveProperty('announced');
+      expect(http.calls).toHaveLength(2);
+    },
+  );
+});
+
+describe('ASN announcements', () => {
+  const starttime = '2026-12-13T16:00:00';
+  const endtime = '2026-12-27T16:00:00';
+  const active = { starttime, endtime };
+  const withdrawn = { starttime, endtime: '2026-12-15T00:00:00' };
+  const row = (prefix: string, timelines = [active]) => ({ prefix, timelines });
+  const body = (prefixes: unknown[], resource = '73') => ({
+    status: 'ok',
+    data: { resource, query_starttime: starttime, query_endtime: endtime, prefixes },
+  });
+  const query = { asn: 'AS73', include_prefixes: true };
+
+  it('orders distinct numeric networks at query end and pages one normalized ASN', async () => {
+    vi.useFakeTimers();
+    http = upstream({
+      routing: () =>
+        Response.json(
+          body([
+            row('2001:db8:10::/48'),
+            row('2001:db8:2::/48'),
+            row('10.0.0.0/8'),
+            row('2.0.0.0/16'),
+            row('2.0.0.0/8'),
+            row('2.0.0.0/8'),
+            row('1.1.1.0/24', [withdrawn]),
+            row('1.0.0.0/8', [withdrawn, { starttime: '2026-12-24T16:00:00', endtime }]),
+          ]),
+        ),
+    });
+    const first = await runToolContract(whoisLookupAsn, {
+      ...query,
+      asn: ' as +0073 ',
+      prefix_limit: 3,
+      include_contacts: true,
+    });
+    expect(first.structuredContent).toMatchObject({
+      asn: 'AS73',
+      contacts: [],
+      announced: {
+        prefixes: ['1.0.0.0/8', '2.0.0.0/8', '2.0.0.0/16'],
+        status: 'found',
+        total: 6,
+        next_offset: 3,
+        observed_at: endtime,
+      },
+    });
+    expect(http.calls.at(-1)?.request.url).toBe(
+      'https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS73',
+    );
+    for (const text of [
+      endtime,
+      'prefix_offset:** 3',
+      'Total:** 6',
+      '1.0.0.0/8',
+      '2.0.0.0/16',
+      'separate from registry ownership',
+    ])
+      expect(textOf(first)).toContain(text);
+    const last = await runToolContract(whoisLookupAsn, {
+      ...query,
+      prefix_offset: 3,
+      prefix_limit: 3,
+    });
+    expect(last.structuredContent).toHaveProperty('announced.prefixes', [
+      '10.0.0.0/8',
+      '2001:db8:2::/48',
+      '2001:db8:10::/48',
+    ]);
+    expect(last.structuredContent).not.toHaveProperty('announced.next_offset');
+    const past = await runToolContract(whoisLookupAsn, { ...query, prefix_offset: 7 });
+    expect(past.structuredContent).toMatchObject({
+      announced: { status: 'found', total: 6, prefixes: [] },
+    });
+    expect(textOf(past)).toContain('None on this page');
+    expect(http.calls).toHaveLength(5);
+    vi.advanceTimersByTime(8 * 3600000);
+    await runToolContract(whoisLookupAsn, query);
+    expect(http.calls).toHaveLength(7);
+  });
+
+  it('serves full default, maximum and clamped pages', async () => {
+    const rows = Array.from({ length: 10001 }, (_, i) => row(`10.${i >> 8}.${i % 256}.0/24`));
+    http = upstream({ routing: () => Response.json(body(rows)) });
+    const first = await runToolContract(whoisLookupAsn, query);
+    expect(first.structuredContent).toHaveProperty('announced.next_offset', 100);
+    for (const prefix_limit of [10000, 10001]) {
+      const page = await runToolContract(whoisLookupAsn, { ...query, prefix_limit });
+      expect(page.structuredContent).toHaveProperty('announced.prefixes.length', 10000);
+      expect(page.structuredContent).toHaveProperty('announced.next_offset', 10000);
+      expect(textOf(page)).toContain('10.39.15.0/24');
+      expect(textOf(page).includes('reduced')).toBe(prefix_limit > 10000);
+      if (prefix_limit > 10000)
+        expect(page.structuredContent).toHaveProperty(
+          'announced.notice',
+          expect.stringContaining('10000'),
+        );
+      else expect(page.structuredContent).not.toHaveProperty('announced.notice');
+    }
+  });
+
+  it.each([
+    { prefix_limit: 0 },
+    { prefix_limit: 1.2 },
+    { prefix_offset: -1 },
+    { prefix_offset: 0.5 },
+  ])('rejects %j before dispatch', async (fields) => {
+    http = upstream();
+    const result = await runToolContract(whoisLookupAsn, { ...query, ...fields });
+    expect(result.structuredContent).toHaveProperty('error.data.reason', 'invalid_arguments');
+    expect(http.calls).toHaveLength(0);
+  });
+  it('distinguishes a successful empty inventory from no request', async () => {
+    http = upstream({ routing: () => Response.json(body([row('1.0.0.0/8', [withdrawn])])) });
+    const off = await runToolContract(whoisLookupAsn, { asn: '73', include_prefixes: false });
+    expect(off.structuredContent).not.toHaveProperty('announced');
+    expect(http.calls).toHaveLength(2);
+    const result = await runToolContract(whoisLookupAsn, query);
+    expect(result.structuredContent).toMatchObject({
+      announced: { prefixes: [], total: 0, status: 'not_found' },
+    });
+    expect(textOf(result)).toContain('Total:** 0');
+  });
+  it.each([
+    null,
+    { status: 'error' },
+    body([], '74'),
+    body([row('bad')]),
+    body([row('8.8.8.8/8')]),
+    body([row('8.8.8.8/32', [])]),
+    body([row('8.8.8.8/32', [{ starttime: endtime, endtime: starttime }])]),
+  ])('keeps failures unknown and uncached for %j', async (invalid) => {
+    let attempts = 0;
+    http = upstream({ routing: () => Response.json(++attempts === 1 ? invalid : body([])) });
+    const failed = await runToolContract(whoisLookupAsn, query);
+    expect(failed.structuredContent).toMatchObject({
+      name: 'EXAMPLE',
+      announced: { total: null, status: 'failed', source_error: expect.any(String) },
+    });
+    expect(textOf(failed)).toContain('Total:** Unknown');
+    expect(textOf(failed)).toContain('Routing error');
+    const next = await runToolContract(whoisLookupAsn, query);
+    expect(next.structuredContent).toHaveProperty('announced.total', 0);
+  });
+  it('does not start routing after a registry miss', async () => {
+    http = upstream({ rdap: () => new Response(null, { status: 404 }) });
+    const result = await runToolContract(whoisLookupAsn, query);
+    expect(result.structuredContent).toHaveProperty('error.data.reason', 'asn_not_found');
+    expect(http.calls).toHaveLength(2);
+  });
+});

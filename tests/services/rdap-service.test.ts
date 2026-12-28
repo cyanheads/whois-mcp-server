@@ -46,7 +46,7 @@ function setup404() {
     },
     {
       match: BOOTSTRAP_ASN,
-      respond: Response.json({ services: [[['64512-64534'], [RDAP_BASE]]] }),
+      respond: Response.json({ services: [[['64495'], [RDAP_BASE]]] }),
     },
     { method: 'GET', match: new RegExp(`^${RDAP_BASE}/`), respond: notFoundResponse() },
   ]);
@@ -76,7 +76,7 @@ describe('RdapService RDAP 404 handling', () => {
     const { http, service } = setup404();
     try {
       const ctx = createMockContext({ errors: whoisLookupAsn.errors });
-      await expect(service.lookupAsn('AS64512', ctx)).rejects.toMatchObject({
+      await expect(service.lookupAsn('AS64495', ctx)).rejects.toMatchObject({
         code: JsonRpcErrorCode.NotFound,
         data: { reason: 'asn_not_found', recovery: { hint: expect.any(String) } },
       });
@@ -103,8 +103,90 @@ describe('RdapService RDAP 404 handling', () => {
         available: null,
         registration_status: 'not_found',
         rdap_coverage: true,
+        rdap_route: 'iana',
       });
     } finally {
+      http.restore();
+    }
+  });
+});
+
+describe('IANA bootstrap cache', () => {
+  it.each([
+    '{"services":',
+    '{"services":[[["com"],[false]]]}',
+    '{"services":[["com",["https://rdap.test"]]]}',
+  ])('does not cache a malformed bootstrap %s as coverage', async (body) => {
+    let attempts = 0;
+    const http = createFetchMock([
+      {
+        match: BOOTSTRAP_DNS,
+        respond: () =>
+          ++attempts === 1
+            ? new Response(body)
+            : Response.json({ services: [[['com'], [RDAP_BASE]]] }),
+      },
+    ]);
+    http.install();
+    try {
+      const service = new RdapService();
+      const ctx = createMockContext();
+      await expect(service.findDomainRdapServer('a.com', ctx)).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'invalid_iana_bootstrap' },
+      });
+      expect(await service.findDomainRdapServer('b.com', ctx)).toEqual({
+        base: RDAP_BASE,
+        route: 'iana',
+      });
+      expect(attempts).toBe(2);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('shares a cold load without letting one waiter cancel the other', async () => {
+    const { http, service } = setup404();
+    const controller = new AbortController();
+    try {
+      const first = service.findDomainRdapServer(
+        'a.com',
+        createMockContext({ signal: controller.signal }),
+      );
+      const second = service.findDomainRdapServer('b.com', createMockContext());
+      controller.abort();
+      await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+      await expect(second).resolves.toEqual({ base: RDAP_BASE, route: 'iana' });
+      expect(http.calls).toHaveLength(1);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('reuses the DNS bootstrap until its 24-hour deadline', async () => {
+    const { http, service } = setup404();
+    vi.useFakeTimers();
+    try {
+      const ctx = createMockContext();
+      const start = Date.now();
+      expect(await service.findDomainRdapServer('first.com', ctx)).toEqual({
+        base: RDAP_BASE,
+        route: 'iana',
+      });
+      vi.setSystemTime(start + 86_399_999);
+      expect(await service.findDomainRdapServer('second.com', ctx)).toEqual({
+        base: RDAP_BASE,
+        route: 'iana',
+      });
+      expect(http.calls).toHaveLength(1);
+      vi.setSystemTime(start + 86_400_000);
+      expect(await service.findDomainRdapServer('third.com', ctx)).toEqual({
+        base: RDAP_BASE,
+        route: 'iana',
+      });
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
       http.restore();
     }
   });
@@ -515,7 +597,11 @@ describe('RIR object evidence', () => {
         }),
     });
     const result = await new RdapService().lookupAsn('24940', createMockContext());
-    expect(result).toEqual({ asn: 'AS24940', ...expected });
+    expect(result).toEqual({
+      asn: 'AS24940',
+      contacts_hint: expect.stringContaining('include_contacts'),
+      ...expected,
+    });
   });
 });
 
@@ -694,14 +780,14 @@ describe('optional registrar detail (#25)', () => {
     expect(result.registrar_detail).toMatchObject({ status: 'failed' });
     expect(http.calls).toHaveLength(3);
   });
-  it('caps redirect loops at five transitions without retrying', async () => {
+  it('caps redirect loops at twenty transitions without retrying', async () => {
     registry(referral, new Response(null, { status: 302, headers: { location: referral } }));
     const result = await new RdapService().lookupDomain('example.com', createMockContext(), true);
     expect(result.registrar_detail).toMatchObject({
       status: 'failed',
       source_error: expect.stringContaining('redirect'),
     });
-    expect(http.calls).toHaveLength(8);
+    expect(http.calls).toHaveLength(23);
   });
   it('propagates cancellation without starting optional work', async () => {
     const controller = new AbortController();
@@ -751,15 +837,6 @@ describe('optional registrar detail (#25)', () => {
     vi.useFakeTimers();
     let bodyEntered = false;
     let bodyAborted = false;
-    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
-      const controller = new AbortController();
-      setTimeout(
-        () =>
-          controller.abort(new DOMException('Total registrar deadline exceeded', 'TimeoutError')),
-        ms,
-      );
-      return controller.signal;
-    });
     http = createFetchMock([
       { match: BOOTSTRAP_DNS, respond: Response.json({ services: [[['com'], [RDAP_BASE]]] }) },
       {
@@ -845,22 +922,12 @@ describe('optional registrar detail (#25)', () => {
     } finally {
       await vi.runAllTimersAsync();
       await pending;
-      vi.mocked(AbortSignal.timeout).mockRestore();
     }
   });
   it('settles a stalled DNS preflight by the deadline and dispatches no late request', async () => {
     vi.useFakeTimers();
     const deferred = Promise.withResolvers<string[]>();
     dnsPending = deferred.promise;
-    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
-      const controller = new AbortController();
-      setTimeout(
-        () =>
-          controller.abort(new DOMException('Total registrar deadline exceeded', 'TimeoutError')),
-        ms,
-      );
-      return controller.signal;
-    });
     registry('https://registrar.example/domain/example.com');
     const nativeSemanticsFetch = globalThis.fetch;
     vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
@@ -878,7 +945,7 @@ describe('optional registrar detail (#25)', () => {
       await vi.advanceTimersByTimeAsync(getServerConfig().rdapTimeoutMs);
       expect(settled).toBe(true);
       expect(await pending).toMatchObject({
-        registrar_detail: { status: 'failed', source_error: expect.stringMatching(/deadline/i) },
+        registrar_detail: { status: 'failed', source_error: expect.stringContaining('timed out') },
       });
     } finally {
       deferred.resolve(['93.184.216.34']);
@@ -886,7 +953,6 @@ describe('optional registrar detail (#25)', () => {
       await pending;
       expect(http.calls).toHaveLength(2);
       vi.mocked(globalThis.fetch).mockRestore();
-      vi.mocked(AbortSignal.timeout).mockRestore();
     }
   });
 });

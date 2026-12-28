@@ -283,7 +283,7 @@ describe('provider rendering characterization', () => {
       await runToolContract(whoisLookupAsn, { asn: 'AS15169' }),
     ];
     for (const [index, result] of results.entries()) {
-      expect(result.isError).not.toBe(true);
+      expect(result.isError, textOf(result)).not.toBe(true);
       expect(result.structuredContent).toMatchObject(
         index < 2 ? { registrar: value } : { name: value, org_name: value, handle: value },
       );
@@ -293,6 +293,43 @@ describe('provider rendering characterization', () => {
       expect(rendered).not.toContain('<strong>Partners</strong>');
     }
   });
+  it('keeps consecutive TXT runs separate across owners, TTLs and line breaks', async () => {
+    const rows = [
+      ['a.example', 0, 'a'],
+      ['a.example', 0, 'a'],
+      ['a.example', 10, ''],
+      ['A.example', 10, 'b'],
+      ['a.example', 10, 'c\rd'],
+      ['a.example', 10, 'e\nf'],
+      ['a.example', 0, '  x  '],
+      ['a.example', 0, '````'],
+    ] as const;
+    http = upstream({
+      dns: () =>
+        Response.json({
+          Status: 0,
+          Answer: rows.map(([name, TTL, data]) => ({ name, type: 16, TTL, data })),
+        }),
+    });
+    const result = await runToolContract(whoisGetDns, { domain: 'a.example', types: ['TXT'] });
+    expect(result.structuredContent).toMatchObject({
+      records: rows.map(([name, ttl, data]) => ({ name, ttl, data })),
+    });
+    const text = textOf(result);
+    expect(text.split('\n').filter((line) => line.startsWith('- name:'))).toEqual([
+      '- name: a.example | TTL: 0s | values: 2',
+      '- name: a.example | TTL: 10s | values: 1',
+      '- name: A.example | TTL: 10s | values: 1',
+      '- name: a.example | TTL: 10s | values: 1',
+      '- name: a.example | TTL: 10s | values: 1',
+      '- name: a.example | TTL: 0s | values: 2',
+    ]);
+    expect(text).toContain('```\nc\rd\n```');
+    expect(text).toContain('```\ne\nf\n```');
+    expect(text).toContain('`````\n  x  \n````\n`````');
+    expect(html(text)).toContain('<pre><code>  x  \n````\n</code></pre>');
+  });
+
   it('preserves plain provider names on both surfaces', async () => {
     http = upstream({
       rdap: () =>

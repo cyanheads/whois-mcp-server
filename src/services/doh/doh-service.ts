@@ -6,10 +6,16 @@
 
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
-import { JsonRpcErrorCode, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import {
+  JsonRpcErrorCode,
+  McpError,
+  serviceUnavailable,
+  timeout,
+} from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import { defaultIsTransient, fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
+import { rethrowWithHttpRecovery } from '@/services/http-recovery.js';
 import {
   DNS_TYPE_NUMBERS,
   type DnsLookupResult,
@@ -19,6 +25,7 @@ import {
   type DohResponse,
   dohResponseSchema,
   type ExtendedDnsError,
+  type FailedDnsQuery,
   type NormalizedDnsRecord,
   type PtrLookupResult,
 } from './types.js';
@@ -35,7 +42,7 @@ const TYPE_NUM_TO_NAME = new Map<number, DnsRecordType>(
 const DNSSEC_RECOVERY = {
   retryable: false,
   recovery: {
-    hint: 'Check DS and DNSKEY records with whois_get_dns and compare the registry dnssec_signed flag with whois_lookup_domain.',
+    hint: 'Query DS alone with whois_get_dns for the zone named in the diagnostic. DNSKEY may fail under the same validation conditions. Compare DS with registry dnssec_signed from whois_lookup_domain when available. Neither alone establishes validation.',
   },
 };
 
@@ -82,7 +89,8 @@ async function queryType(
   domain: string,
   type: DnsRecordType,
   ctx: Context,
-): Promise<QueryResult | { failure: McpError; validationFailed: boolean }> {
+  signal: AbortSignal,
+): Promise<QueryResult | { failure: McpError; validationFailed: boolean; detail: FailedDnsQuery }> {
   const config = getServerConfig();
   const diagnostics = new Map<string, ExtendedDnsError>();
   let validationFailed = false;
@@ -90,15 +98,15 @@ async function queryType(
     const url = `${ENDPOINTS[source]}?name=${encodeURIComponent(domain)}&type=${type}`;
     return withRetry(
       async () => {
-        ctx.signal.throwIfAborted();
+        signal.throwIfAborted();
         const reply = await fetchWithTimeout(url, config.dohTimeoutMs, ctx, {
           headers: { Accept: 'application/dns-json' },
-          signal: ctx.signal,
-        });
+          signal,
+        }).catch(rethrowWithHttpRecovery);
         let data: DohResponse | undefined;
         try {
           data = dohResponseSchema.parse(await reply.json());
-          ctx.signal.throwIfAborted();
+          signal.throwIfAborted();
           if (!data.TC && (data.Status === 0 || data.Status === 3)) {
             return {
               records: parseRecords(data.Answer),
@@ -115,18 +123,13 @@ async function queryType(
           ctx.signal.throwIfAborted();
           if (!(error instanceof SyntaxError || error instanceof z.ZodError)) throw error;
           // Parser messages can quote provider body fragments. Only relay verified DNS fields.
-          const details = [...diagnostics.values()];
           throw serviceUnavailable(
-            withDiagnostics(
-              `DNS ${type} query via ${source} failed: malformed resolver response.`,
-              details,
-            ),
+            `DNS ${type} query via ${source} failed: malformed resolver response.`,
             {
               reason: 'dns_response_failed',
               type,
               resolver: source,
               ...(data && { status: data.Status, truncated: data.TC === true }),
-              ...(details.length ? { extended_errors: details } : {}),
               retryable: false,
               recovery: validationFailed
                 ? DNSSEC_RECOVERY.recovery
@@ -142,79 +145,90 @@ async function queryType(
         const rejected =
           !data.TC && data.Status === 2 && errors.some(({ code }) => code >= 6 && code <= 12);
         validationFailed ||= rejected;
-        const details = [...diagnostics.values()];
         const reason = data.TC ? 'truncated response' : `RCODE ${data.Status}`;
-        throw serviceUnavailable(
-          withDiagnostics(`DNS ${type} query via ${source} failed: ${reason}.`, details),
-          {
-            reason: 'dns_response_failed',
-            type,
-            resolver: source,
-            status: data.Status,
-            truncated: data.TC === true,
-            ...(details.length ? { extended_errors: details } : {}),
-            ...(rejected ? DNSSEC_RECOVERY : {}),
-          },
-        );
+        throw serviceUnavailable(`DNS ${type} query via ${source} failed: ${reason}.`, {
+          reason: 'dns_response_failed',
+          type,
+          resolver: source,
+          status: data.Status,
+          truncated: data.TC === true,
+          ...(rejected ? DNSSEC_RECOVERY : {}),
+        });
       },
       {
         operation: `doh.fetchSingleType.${source}`,
         context: ctx,
         maxRetries: config.dohMaxRetries,
         baseDelayMs: 500,
-        signal: ctx.signal,
+        signal,
       },
     );
   };
 
-  if (type !== 'CAA') {
-    try {
-      return await query('cloudflare');
-    } catch (error) {
-      ctx.signal.throwIfAborted();
-      if (error instanceof Error && error.name === 'AbortError') throw error;
-      if (
-        error instanceof McpError &&
-        (error.code === JsonRpcErrorCode.RequestCancelled ||
-          error.data?.reason === 'invalid_arguments')
-      )
-        throw error;
-    }
-  }
+  let resolver: DnsResolver = type === 'CAA' ? 'nextdns' : 'cloudflare';
   try {
-    return await query('nextdns');
-  } catch (error) {
+    if (resolver === 'cloudflare') {
+      try {
+        return await query(resolver);
+      } catch (error) {
+        signal.throwIfAborted();
+        if (
+          !(error instanceof McpError) ||
+          error.code === JsonRpcErrorCode.RequestCancelled ||
+          error.data?.reason === 'invalid_arguments'
+        )
+          throw error;
+        resolver = 'nextdns';
+      }
+    }
+    return await query(resolver);
+  } catch (cause) {
     ctx.signal.throwIfAborted();
+    const error = signal.aborted
+      ? timeout('DNS lookup deadline expired.', undefined, { cause })
+      : cause;
     if (
       !(error instanceof McpError) ||
       error.code === JsonRpcErrorCode.RequestCancelled ||
       error.data?.reason === 'invalid_arguments'
     )
       throw error;
-    let failure = error;
-    // A generic fallback still gets its own retries before the primary diagnosis reaches the caller.
-    if (error.data?.reason === 'dns_response_failed') {
-      if (validationFailed && error.data.retryable !== false)
-        failure = serviceUnavailable(
-          error.message,
-          { ...error.data, ...DNSSEC_RECOVERY },
-          { cause: error },
-        );
-    } else if (diagnostics.size) {
-      const details = [...diagnostics.values()];
-      failure = new McpError(
-        error.code,
-        withDiagnostics(error.message, details),
-        {
-          ...error.data,
-          type,
-          resolver: 'nextdns',
-          extended_errors: details,
-        },
-        { cause: error },
-      );
-    }
-    return { failure, validationFailed };
+    const dns = error.data?.reason === 'dns_response_failed' ? error.data : undefined;
+    const details = [...diagnostics.values()];
+    // Attach diagnostics after retries. A transport failure retains its own code and recovery.
+    const failure = new McpError(
+      error.code,
+      withDiagnostics(error.message, details),
+      {
+        ...error.data,
+        type,
+        resolver,
+        ...(details.length ? { extended_errors: details } : {}),
+        ...(dns && validationFailed ? DNSSEC_RECOVERY : {}),
+        ...(error.code === JsonRpcErrorCode.Timeout && error.data?.status === undefined
+          ? {
+              reason: 'dns_response_failed',
+              retryable: true,
+              recovery: { hint: 'Retry the timed out DNS query later or use another resolver.' },
+            }
+          : {}),
+      },
+      { cause: error },
+    );
+    return {
+      failure,
+      validationFailed,
+      detail: {
+        name: domain,
+        type,
+        resolver,
+        message: error.message,
+        retryable: defaultIsTransient(failure),
+        ...(typeof dns?.status === 'number' ? { status: dns.status } : {}),
+        ...(typeof dns?.truncated === 'boolean' ? { truncated: dns.truncated } : {}),
+        ...(details.length ? { extended_errors: details } : {}),
+      },
+    };
   }
 }
 
@@ -248,24 +262,43 @@ function collectRecords(replies: QueryResult[]): NormalizedDnsRecord[] {
   return records;
 }
 
+/** The preferred diagnosis is the public error. Partial dossiers also need every failed query. */
+export class DnsLookupFailure extends McpError {
+  readonly failures: FailedDnsQuery[];
+  constructor(primary: McpError, failures: FailedDnsQuery[]) {
+    super(primary.code, primary.message, primary.data, { cause: primary });
+    this.failures = failures;
+  }
+}
+
 export class DohService {
   /** Resolve unique types in parallel but project replies in first-requested order. */
-  async lookup(domain: string, types: DnsRecordType[], ctx: Context): Promise<DnsLookupResult> {
+  async lookup(
+    domain: string,
+    types: DnsRecordType[],
+    ctx: Context,
+    deadline = AbortSignal.timeout(45_000),
+  ): Promise<DnsLookupResult> {
     ctx.signal.throwIfAborted();
+    const signal = AbortSignal.any([ctx.signal, deadline]);
     const results = await Promise.all(
-      [...new Set(types)].map((type) => queryType(domain, type, ctx)),
+      [...new Set(types)].map((type) => queryType(domain, type, ctx, signal)),
     );
     ctx.signal.throwIfAborted();
     // Expected upstream errors compete in request order. Cancellation still rejects immediately.
     const replies: QueryResult[] = [];
+    const failures: FailedDnsQuery[] = [];
     let firstFailure: McpError | undefined;
+    let validationFailure: McpError | undefined;
     for (const result of results) {
       if ('failure' in result) {
-        if (result.validationFailed) throw result.failure;
+        failures.push(result.detail);
+        if (result.validationFailed) validationFailure ??= result.failure;
         firstFailure ??= result.failure;
       } else replies.push(result);
     }
-    if (firstFailure) throw firstFailure;
+    if (!replies.length && firstFailure)
+      throw new DnsLookupFailure(validationFailure ?? firstFailure, failures);
     const querySources = replies.map((reply) => reply.attribution);
     return {
       domain,
@@ -275,6 +308,7 @@ export class DohService {
         ? 'cloudflare'
         : 'nextdns',
       query_sources: querySources,
+      ...(failures.length ? { failed_queries: failures } : {}),
     };
   }
 

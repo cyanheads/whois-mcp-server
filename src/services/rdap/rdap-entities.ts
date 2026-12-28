@@ -6,7 +6,7 @@ import { normalizeDomainName } from '@/domain-name.js';
 import type { NormalizedDomain, RdapDomainRaw, RdapEntity, VCard } from './types.js';
 
 /** Extract vCard field value by field name */
-function vcardField(vcard: VCard, fieldName: string, nonBlank = false): string | undefined {
+export function vcardField(vcard: VCard, fieldName: string, nonBlank = false): string | undefined {
   if (!Array.isArray(vcard)) return;
   for (const entry of vcard) {
     if (Array.isArray(entry) && entry[0] === fieldName) {
@@ -26,7 +26,10 @@ function entityName(entity: RdapEntity): string | undefined {
 }
 
 /** Walk in provider order without recursing down an untrusted entity tree. */
-function* entitiesByRole(entities: RdapEntity[], role: string): Generator<RdapEntity, undefined> {
+export function* entitiesByRole(
+  entities: RdapEntity[],
+  role?: string,
+): Generator<RdapEntity, undefined> {
   if (!Array.isArray(entities)) return;
   const stack = [entities.values()];
   while (stack.length) {
@@ -36,7 +39,7 @@ function* entitiesByRole(entities: RdapEntity[], role: string): Generator<RdapEn
       continue;
     }
     const entity = next.value;
-    if (Array.isArray(entity?.roles) && entity.roles.includes(role)) yield entity;
+    if (Array.isArray(entity?.roles) && (!role || entity.roles.includes(role))) yield entity;
     if (Array.isArray(entity?.entities)) stack.push(entity.entities.values());
   }
 }
@@ -57,12 +60,13 @@ function placeholder(value: string | undefined) {
   return value !== undefined && REDACTED_VALUES.has(value.trim().toUpperCase());
 }
 
-function publicText(value: unknown): value is string {
+/** Exclude empty values and provider redaction placeholders. */
+export function publicText(value: unknown): value is string {
   return typeof value === 'string' && value.trim() !== '' && !placeholder(value);
 }
 
 /** Preserve the published spelling, including international and quoted mailboxes. */
-function usableEmail(value: string): boolean {
+export function usableEmail(value: string): boolean {
   const text = value.trim();
   const at = text.lastIndexOf('@');
   if (at <= 0 || !normalizeDomainName(text.slice(at + 1), 'registration')) return false;
@@ -156,7 +160,7 @@ function registrantAddress(card: VCard | undefined) {
 }
 
 /** Registrant organization and explicit, scoped privacy evidence; absence stays unknown. */
-export function registrantEvidence(raw: RdapDomainRaw, source: 'registry' | 'registrar') {
+export function registrantEvidence(raw: RdapDomainRaw) {
   const registrant = entitiesByRole(raw.entities ?? [], 'registrant').next().value;
   const org = registrant?.vcardArray ? vcardField(registrant.vcardArray[1], 'org') : undefined;
   const entityRedaction =
@@ -173,7 +177,7 @@ export function registrantEvidence(raw: RdapDomainRaw, source: 'registry' | 'reg
     ),
   );
   return {
-    ...(source === 'registrar' ? registrantAddress(registrant?.vcardArray?.[1]) : {}),
+    ...registrantAddress(registrant?.vcardArray?.[1]),
     ...(org && !placeholder(org) ? { registrant_org: org } : {}),
     registrant_redacted: entityRedaction || scopedRedaction ? true : null,
   };
@@ -192,37 +196,25 @@ export function registrarEvidence(entities: RdapEntity[]) {
   };
 }
 
-/** Find the first usable abuse email in provider entity order, including nested contacts. */
-export function firstAbuseEmail(entities: RdapEntity[]): string | undefined {
-  for (const entity of entitiesByRole(entities, 'abuse')) {
-    const card = entity.vcardArray?.[1];
-    if (Array.isArray(card)) {
-      const email = vcardField(card, 'email', true);
-      if (email !== undefined) return email;
-    }
-  }
-  return;
-}
-
 /** RIPE assigns the registrant role to maintainers as well as organizations. */
 export function rirOrganization(
   entities: RdapEntity[],
   rir: string | undefined,
-): string | undefined {
+): RdapEntity | undefined {
   if (rir === 'RIPE') {
     for (const entity of entities) {
-      const card = entity.vcardArray?.[1];
+      const card = entity?.vcardArray?.[1];
       if (
-        entity.roles?.includes('registrant') &&
+        Array.isArray(entity?.roles) &&
+        entity.roles.includes('registrant') &&
         Array.isArray(card) &&
         vcardField(card, 'kind') === 'org'
       ) {
         const name = vcardField(card, 'fn', true);
-        if (name !== undefined) return name;
+        if (name !== undefined) return entity;
       }
     }
     return;
   }
-  const registrant = entitiesByRole(entities, 'registrant').next().value;
-  return registrant ? entityName(registrant) : undefined;
+  return entitiesByRole(entities, 'registrant').next().value;
 }

@@ -11,6 +11,7 @@ import { getRoutingService } from '@/services/routing/routing-service.js';
 import { IP_PATTERN } from './_fqdn.js';
 import { literal } from './_literal.js';
 import { extendedErrorsSchema, formatExtendedErrors } from './_query-sources.js';
+import { formatRir, includeContacts, rirFields } from './_rir.js';
 
 export const whoisLookupIp = tool('whois_lookup_ip', {
   title: 'IP Address / Network Lookup',
@@ -26,6 +27,7 @@ export const whoisLookupIp = tool('whois_lookup_ip', {
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
+    include_contacts: includeContacts,
     include_routing: z
       .boolean()
       .default(false)
@@ -47,6 +49,7 @@ export const whoisLookupIp = tool('whois_lookup_ip', {
   }),
 
   output: z.object({
+    ...rirFields,
     routing: z
       .object({
         status: z
@@ -124,7 +127,6 @@ export const whoisLookupIp = tool('whois_lookup_ip', {
       .describe(
         'Registrant organization. For RIPE, only a direct organization registrant qualifies.',
       ),
-    abuse_email: z.string().optional().describe('Abuse contact email address.'),
     registration_date: z
       .string()
       .optional()
@@ -160,6 +162,13 @@ export const whoisLookupIp = tool('whois_lookup_ip', {
   }),
 
   errors: [
+    {
+      reason: 'registry_rate_limited',
+      code: JsonRpcErrorCode.RateLimited,
+      when: 'The registry refused the request because its query limit was exceeded.',
+      recovery: 'Wait before querying this registry again.',
+      thrownBy: 'service',
+    },
     {
       reason: 'ip_no_rdap_route',
       code: JsonRpcErrorCode.NotFound,
@@ -201,7 +210,7 @@ export const whoisLookupIp = tool('whois_lookup_ip', {
     ctx.log.info('RDAP IP lookup', { ip: input.ip });
 
     // getRdapService().lookupIp already throws invalid_ip / private_range via factories with data.reason
-    const network = await getRdapService().lookupIp(input.ip, ctx);
+    const network = await getRdapService().lookupIp(input.ip, ctx, input.include_contacts);
 
     // PTR lookup — best-effort, failure = null
     const { base, isIpv6 } = parsed;
@@ -219,8 +228,12 @@ export const whoisLookupIp = tool('whois_lookup_ip', {
     lines.push(`# IP: ${result.ip}`);
     if (result.rdap_source) lines.push(`**RIR Source:** ${literal(result.rdap_source)}`);
     if (result.org_name) lines.push(`**Organization:** ${literal(result.org_name)}`);
-    if (result.cidrs.length) lines.push(`**CIDRs:** ${result.cidrs.map(literal).join(', ')}`);
-    if (result.cidr) lines.push(`**CIDR:** ${literal(result.cidr)}`);
+    if (result.cidr !== undefined && !result.cidrs.includes(result.cidr))
+      lines.push(`**CIDR:** ${literal(result.cidr)}`);
+    if (result.cidrs.length) {
+      const label = result.cidrs.length === 1 ? 'CIDR' : 'CIDRs';
+      lines.push(`**${label}:** ${result.cidrs.map(literal).join(', ')}`);
+    }
     if (result.start_address !== undefined && result.end_address !== undefined) {
       lines.push(`**Range:** ${literal(result.start_address)} — ${literal(result.end_address)}`);
     } else if (result.start_address !== undefined) {
@@ -239,7 +252,7 @@ export const whoisLookupIp = tool('whois_lookup_ip', {
     if (result.ip_version) lines.push(`**IP Version:** ${literal(result.ip_version)}`);
     if (result.country) lines.push(`**Country:** ${literal(result.country)}`);
     if (result.handle) lines.push(`**Handle:** ${literal(result.handle)}`);
-    if (result.abuse_email) lines.push(`**Abuse Email:** ${literal(result.abuse_email)}`);
+    lines.push(...formatRir(result));
     if (result.registration_date)
       lines.push(`**Registration Date:** ${literal(result.registration_date)}`);
     if (result.last_changed) lines.push(`**Last Changed:** ${literal(result.last_changed)}`);

@@ -5,7 +5,7 @@
  */
 
 import { isIP } from 'node:net';
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import {
   McpError,
@@ -14,25 +14,24 @@ import {
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import { BoundedCache, fetchWithTimeout } from '@cyanheads/mcp-ts-core/utils';
 import { parse } from 'tldts';
 import { getServerConfig } from '@/config/server-config.js';
 import { normalizeDomainName } from '@/domain-name.js';
+import { rethrowWithHttpRecovery } from '@/services/http-recovery.js';
+import { DomainCoverage, registryBase } from './domain-coverage.js';
+import { fetchRdap } from './fetch-rdap.js';
 import { ipv4String, type QueryCidr, queryCoverage } from './query-coverage.js';
-import {
-  firstAbuseEmail,
-  registrantEvidence,
-  registrarEvidence,
-  rirOrganization,
-} from './rdap-entities.js';
+import { registrantEvidence, registrarEvidence } from './rdap-entities.js';
+import { rirEvidence } from './rir-evidence.js';
 import type {
-  IanaBootstrap,
   NormalizedAsn,
   NormalizedDomain,
   NormalizedIpNetwork,
   RdapAutnumRaw,
   RdapDomainRaw,
   RdapIpNetworkRaw,
+  RdapRoute,
 } from './types.js';
 
 // IANA bootstrap endpoints
@@ -42,6 +41,10 @@ const IANA_IPV6_BOOTSTRAP = 'https://data.iana.org/rdap/ipv6.json';
 const IANA_ASN_BOOTSTRAP = 'https://data.iana.org/rdap/asn.json';
 
 const BOOTSTRAP_TTL_MS = 24 * 60 * 60 * 1000; // 24h
+const BootstrapSchema = z.object({
+  services: z.array(z.tuple([z.array(z.string()), z.array(z.string())])),
+});
+type IanaBootstrap = z.infer<typeof BootstrapSchema>;
 
 /** Parsed lookup address; mapped IPv6 resolves through its embedded IPv4 address. */
 type ParsedIp = { valid: true; base: string; value: bigint; isIpv6: boolean } & (
@@ -149,9 +152,20 @@ function rirFromUrl(href: string): string | undefined {
   const url = URL.parse(href);
   if (!url) return;
   const hostname = url.hostname.toLowerCase().replace(/\.$/, '');
+  if (hostname === 'registro.br' || hostname.endsWith('.registro.br')) return 'LACNIC';
   for (const rir of ['arin', 'ripe', 'apnic', 'lacnic', 'afrinic']) {
     if (hostname === `${rir}.net` || hostname.endsWith(`.${rir}.net`)) return rir.toUpperCase();
   }
+  return;
+}
+
+/** IANA special-purpose AS numbers. AS112 retains its public registration. */
+function reservation(asn: number) {
+  if (asn === 23456) return 'AS_TRANS';
+  if (asn === 65535 || asn === 4294967295) return 'the last ASN of its range';
+  if ((asn >= 64496 && asn <= 64511) || (asn >= 65536 && asn <= 65551)) return 'documentation';
+  if ((asn >= 64512 && asn <= 65534) || (asn >= 4200000000 && asn <= 4294967294))
+    return 'private use';
   return;
 }
 
@@ -181,14 +195,16 @@ function primaryDomain(raw: unknown, domain: string): RdapDomainRaw {
   return raw as RdapDomainRaw;
 }
 
+const transferTimestamp = z.iso.datetime({ offset: true });
+
 /** Normalize RDAP domain response to our output shape */
 function normalizeDomain(
   raw: RdapDomainRaw,
   domain: string,
 ): NormalizedDomain & { rdap_coverage: true } {
-  const events = raw.events ?? [];
+  const events = Array.isArray(raw.events) ? raw.events : [];
   const getDate = (action: string): string | undefined =>
-    events.find((e) => e.eventAction === action)?.eventDate;
+    events.find((e) => e?.eventAction === action)?.eventDate;
 
   const nameservers = (raw.nameservers ?? [])
     .map((ns) => (ns.ldhName ?? ns.unicodeName ?? '').toLowerCase())
@@ -206,7 +222,7 @@ function normalizeDomain(
     nameservers,
     dnssec_signed: raw.secureDNS?.delegationSigned ?? null,
     ...registrarEvidence(raw.entities ?? []),
-    ...registrantEvidence(raw, 'registry'),
+    ...registrantEvidence(raw),
   };
 
   if (raw.handle !== undefined) result.handle = raw.handle;
@@ -214,17 +230,33 @@ function normalizeDomain(
   if (updatedDate !== undefined) result.updated_date = updatedDate;
   if (expiryDate !== undefined) result.expiry_date = expiryDate;
   if (rdapLastUpdated !== undefined) result.rdap_last_updated = rdapLastUpdated;
+  // Parse only whole seconds. Engines disagree on precision beyond milliseconds.
+  let latestSecondMs = Number.NEGATIVE_INFINITY;
+  let latestFraction = '';
+  for (const event of events) {
+    if (event?.eventAction !== 'transfer' || !transferTimestamp.safeParse(event.eventDate).success)
+      continue;
+    const secondMs = Date.parse(event.eventDate.replace(/\.\d+/, ''));
+    // Decimal digits, with insignificant trailing zeros removed, sort lexicographically.
+    const fraction = /\.(\d*[1-9])/.exec(event.eventDate)?.[1] ?? '';
+    if (secondMs > latestSecondMs || (secondMs === latestSecondMs && fraction > latestFraction)) {
+      result.transfer_date = event.eventDate;
+      latestSecondMs = secondMs;
+      latestFraction = fraction;
+    }
+  }
 
   return result;
 }
 
 /** Normalize shared evidence from the queried IP or ASN object. */
-function rirObjectEvidence(raw: RdapIpNetworkRaw | RdapAutnumRaw, responseUrl: string) {
+function rirObjectEvidence(
+  raw: RdapIpNetworkRaw | RdapAutnumRaw,
+  responseUrl: string,
+  includeContacts: boolean,
+) {
   const self = raw.links?.find((link) => link.rel === 'self')?.href;
   const rir = self ? rirFromUrl(self) : undefined;
-  const entities = raw.entities ?? [];
-  const orgName = rirOrganization(entities, rir ?? rirFromUrl(responseUrl));
-  const abuseEmail = firstAbuseEmail(entities);
   const country = raw.country;
   const normalizedCountry =
     country?.length === 2 && /^[a-zA-Z]{2}$/.test(country) ? country.toUpperCase() : country;
@@ -240,8 +272,7 @@ function rirObjectEvidence(raw: RdapIpNetworkRaw | RdapAutnumRaw, responseUrl: s
     rir,
     fields: {
       ...(normalizedCountry != null ? { country: normalizedCountry } : {}),
-      ...(orgName !== undefined ? { org_name: orgName } : {}),
-      ...(abuseEmail !== undefined ? { abuse_email: abuseEmail } : {}),
+      ...rirEvidence(raw, rir ?? rirFromUrl(responseUrl), includeContacts),
       ...(registrationDate !== undefined ? { registration_date: registrationDate } : {}),
       ...(lastChanged !== undefined ? { last_changed: lastChanged } : {}),
     },
@@ -262,8 +293,9 @@ function normalizeIpNetwork(
   ip: string,
   parsed: ParsedIp,
   responseUrl: string,
+  includeContacts: boolean,
 ): NormalizedIpNetwork {
-  const { rir, fields } = rirObjectEvidence(raw, responseUrl);
+  const { rir, fields } = rirObjectEvidence(raw, responseUrl, includeContacts);
   const cidrs = (raw.cidr0_cidrs ?? []).flatMap((component) => {
     const prefix = component.v4prefix ?? component.v6prefix;
     return prefix !== undefined && component.length !== undefined
@@ -305,8 +337,13 @@ function normalizeIpNetwork(
 }
 
 /** Normalize RDAP autnum (ASN) response */
-function normalizeAutnum(raw: RdapAutnumRaw, asn: string, responseUrl: string): NormalizedAsn {
-  const { rir, fields } = rirObjectEvidence(raw, responseUrl);
+function normalizeAutnum(
+  raw: RdapAutnumRaw,
+  asn: string,
+  responseUrl: string,
+  includeContacts: boolean,
+): NormalizedAsn {
+  const { rir, fields } = rirObjectEvidence(raw, responseUrl, includeContacts);
   const result: NormalizedAsn = { asn, ...fields };
 
   if (raw.handle !== undefined) result.handle = raw.handle;
@@ -332,34 +369,51 @@ export function icannRegistrableParent(domain: string): string | undefined {
 }
 
 /** Identify an exact registry-record miss without treating operational errors as absence. */
-export function isDomainNotFound(error: unknown): error is McpError {
+export function isDomainNotFound(
+  error: unknown,
+): error is McpError & { data: { reason: 'domain_not_found'; rdap_route: RdapRoute } } {
   return error instanceof McpError && error.data?.reason === 'domain_not_found';
 }
 
 // ─── Service class ────────────────────────────────────────────────────────────
 
 export class RdapService {
-  private bootstrapCache: Map<string, { data: IanaBootstrap; fetchedAt: number }> = new Map();
+  private readonly coverage = new DomainCoverage(BOOTSTRAP_TTL_MS);
+  private readonly bootstrapCache = new BoundedCache<IanaBootstrap>({
+    name: 'iana_rdap_bootstrap',
+    ttlMs: BOOTSTRAP_TTL_MS,
+    maxBytes: 1024 * 1024,
+  });
 
   /** Fetch and cache a bootstrap JSON from IANA */
-  private async fetchBootstrap(url: string, ctx: Context): Promise<IanaBootstrap> {
-    const cached = this.bootstrapCache.get(url);
-    if (cached && Date.now() - cached.fetchedAt < BOOTSTRAP_TTL_MS) {
-      return cached.data;
-    }
-
-    const config = getServerConfig();
-    const response = await fetchWithTimeout(url, config.rdapTimeoutMs, ctx, {
-      headers: { Accept: 'application/json' },
-      signal: ctx.signal,
-    });
-    const data = (await response.json()) as IanaBootstrap;
-    this.bootstrapCache.set(url, { data, fetchedAt: Date.now() });
-    return data;
+  private fetchBootstrap(url: string, ctx: Context): Promise<IanaBootstrap> {
+    return this.bootstrapCache.getOrLoad(
+      url,
+      async (signal) => {
+        const response = await fetchWithTimeout(url, getServerConfig().rdapTimeoutMs, ctx, {
+          headers: { Accept: 'application/json' },
+          signal,
+        }).catch(rethrowWithHttpRecovery);
+        try {
+          return BootstrapSchema.parse(await response.json());
+        } catch (cause) {
+          if (!(cause instanceof SyntaxError || cause instanceof z.ZodError)) throw cause;
+          throw serviceUnavailable(
+            'IANA returned an invalid RDAP bootstrap document.',
+            { reason: 'invalid_iana_bootstrap' },
+            { cause },
+          );
+        }
+      },
+      { signal: ctx.signal },
+    );
   }
 
-  /** Find the RDAP server URL for a domain's TLD via IANA bootstrap */
-  async findDomainRdapServer(domain: string, ctx: Context): Promise<string | null> {
+  /** Prefer the most specific IANA entry before consulting verified registry routes. */
+  async findDomainRdapServer(
+    domain: string,
+    ctx: Context,
+  ): Promise<{ base: string; route: RdapRoute } | null> {
     const bootstrap = await this.fetchBootstrap(IANA_DNS_BOOTSTRAP, ctx);
 
     const twoLabel = extractTwoLabelSuffix(domain);
@@ -368,12 +422,14 @@ export class RdapService {
     for (const candidate of [twoLabel, singleLabel]) {
       if (!candidate) continue;
       for (const [tlds, servers] of bootstrap.services) {
-        if (tlds.includes(candidate) && servers.length > 0) {
-          return servers[0]?.replace(/\/$/, '') ?? null;
+        const server = servers[0];
+        if (tlds.includes(candidate) && server) {
+          return { base: server.replace(/\/$/, ''), route: 'iana' };
         }
       }
     }
-    return null;
+    const base = registryBase(singleLabel);
+    return base ? { base, route: 'registry' } : null;
   }
 
   /** Find the RDAP server URL for an IP address via IANA bootstrap */
@@ -459,6 +515,7 @@ export class RdapService {
       return {
         domain: domain.toLowerCase(),
         rdap_coverage: false,
+        ...(await this.coverage.explain(extractToplevelTld(domain), ctx)),
         status: [],
         nameservers: [],
         dnssec_signed: null,
@@ -466,40 +523,29 @@ export class RdapService {
       };
     }
 
-    const config = getServerConfig();
-    const url = `${rdapServer}/domain/${encodeURIComponent(domain.toLowerCase())}`;
-
+    const url = `${rdapServer.base}/domain/${encodeURIComponent(domain.toLowerCase())}`;
     try {
-      const raw = await withRetry(
-        async () => {
-          const response = await fetchWithTimeout(url, config.rdapTimeoutMs, ctx, {
-            headers: { Accept: 'application/rdap+json, application/json' },
-            signal: ctx.signal,
-            expectedStatuses: [404],
-          });
-          return response.json() as Promise<RdapDomainRaw>;
-        },
-        {
-          operation: 'rdap.lookupDomain',
-          context: ctx,
-          maxRetries: config.rdapMaxRetries,
-          baseDelayMs: 1000,
-          signal: ctx.signal,
-          // A missing registry object is terminal, not an eligibility statement.
-          isTransient: (err: unknown) => !isRdapNotFound(err),
-        },
-      );
-      const record = normalizeDomain(primaryDomain(raw, domain), domain);
+      const { raw } = await fetchRdap(url, 'rdap.lookupDomain', ctx);
+      const validated = primaryDomain(raw, domain);
+      const record = normalizeDomain(validated, domain);
+      record.rdap_route = rdapServer.route;
       ctx.signal.throwIfAborted();
-      if (includeRegistrar) record.registrar_detail = await this.registrarDetail(raw, domain, ctx);
+      if (includeRegistrar)
+        record.registrar_detail = await this.registrarDetail(validated, domain, ctx);
       return record;
     } catch (err) {
       // RDAP 404 establishes record absence only.
       if (isRdapNotFound(err)) {
         throw notFound(`No RDAP domain record found for "${domain}" (404).`, {
           reason: 'domain_not_found',
+          rdap_route: rdapServer.route,
           domain: domain.toLowerCase(),
         });
+      }
+      // Keep the framework's private-body metadata on the original error.
+      if (err instanceof McpError && err.data && !ctx.signal.aborted) {
+        err.data.rdap_route = rdapServer.route;
+        err.message = `${err.message} RDAP route: ${rdapServer.route}.`;
       }
       throw err;
     }
@@ -520,28 +566,11 @@ export class RdapService {
       const url = new URL(referral);
       if (url.protocol !== 'https:' || url.username || url.password)
         throw validationError('Registrar referral must use HTTPS without credentials.');
-      const signal = AbortSignal.any([
-        ctx.signal,
-        AbortSignal.timeout(getServerConfig().rdapTimeoutMs),
-      ]);
-      signal.throwIfAborted();
-      const aborted = Promise.withResolvers<never>();
-      const onAbort = () => aborted.reject(signal.reason);
-      signal.addEventListener('abort', onAbort, { once: true });
-      let response: Response;
-      try {
-        // The guard's DNS preflight precedes its fetch timer; bound that await as well.
-        response = await Promise.race([
-          fetchWithTimeout(url, getServerConfig().rdapTimeoutMs, ctx, {
-            headers: { Accept: 'application/rdap+json' },
-            signal,
-            rejectPrivateIPs: true,
-          }),
-          aborted.promise,
-        ]);
-      } finally {
-        signal.removeEventListener('abort', onAbort);
-      }
+      const response = await fetchWithTimeout(url, getServerConfig().rdapTimeoutMs, ctx, {
+        headers: { Accept: 'application/rdap+json' },
+        signal: ctx.signal,
+        rejectPrivateIPs: true,
+      });
       if (
         !response.headers
           .get('content-type')
@@ -552,7 +581,7 @@ export class RdapService {
       )
         throw serviceUnavailable('Registrar response is not RDAP JSON.');
       const detail: unknown = await response.json();
-      signal.throwIfAborted();
+      ctx.signal.throwIfAborted();
       if (
         !detail ||
         typeof detail !== 'object' ||
@@ -563,7 +592,7 @@ export class RdapService {
         detail.ldhName.toLowerCase() !== domain.toLowerCase()
       )
         throw serviceUnavailable('Registrar response does not contain the matching domain object.');
-      const evidence = registrantEvidence(detail as RdapDomainRaw, 'registrar');
+      const evidence = registrantEvidence(detail as RdapDomainRaw);
       return { status: 'found', source: response.url || url.href, ...evidence };
     } catch (error) {
       ctx.signal.throwIfAborted();
@@ -583,9 +612,19 @@ export class RdapService {
     domain: string,
     ctx: Context,
   ): Promise<
-    | { available: null; registration_status: 'not_found'; rdap_coverage: true }
+    | {
+        available: null;
+        registration_status: 'not_found';
+        rdap_coverage: true;
+        rdap_route: RdapRoute;
+      }
     | { available: false; registration_status: 'registered'; record: NormalizedDomain }
-    | { available: null; registration_status: 'unknown'; rdap_coverage: false }
+    | {
+        available: null;
+        registration_status: 'unknown';
+        rdap_coverage: false;
+        coverage_note?: string;
+      }
   > {
     const parent = icannRegistrableParent(domain);
     if (parent) {
@@ -594,50 +633,30 @@ export class RdapService {
         registrable_parent: parent,
       });
     }
-    const rdapServer = await this.findDomainRdapServer(domain, ctx);
-
-    if (!rdapServer) {
-      return { available: null, registration_status: 'unknown', rdap_coverage: false };
-    }
-
-    const config = getServerConfig();
-    const url = `${rdapServer}/domain/${encodeURIComponent(domain.toLowerCase())}`;
-
     try {
-      const raw = await withRetry(
-        async () => {
-          const response = await fetchWithTimeout(url, config.rdapTimeoutMs, ctx, {
-            headers: { Accept: 'application/rdap+json, application/json' },
-            signal: ctx.signal,
-            expectedStatuses: [404],
-          });
-          return response.json() as Promise<RdapDomainRaw>;
-        },
-        {
-          operation: 'rdap.checkAvailability',
-          context: ctx,
-          maxRetries: config.rdapMaxRetries,
-          baseDelayMs: 1000,
-          signal: ctx.signal,
-          // A registry miss is terminal record-status data.
-          isTransient: (err: unknown) => !isRdapNotFound(err),
-        },
-      );
-
-      ctx.signal.throwIfAborted();
-      const record = normalizeDomain(primaryDomain(raw, domain), domain);
+      const record = await this.lookupDomain(domain, ctx);
+      if (!record.rdap_coverage) {
+        return {
+          available: null,
+          registration_status: 'unknown',
+          rdap_coverage: false,
+          ...(record.coverage_note && { coverage_note: record.coverage_note }),
+        };
+      }
       return { available: false, registration_status: 'registered', record };
     } catch (err) {
-      // Preserve record absence independently of registration eligibility.
-      if (isRdapNotFound(err)) {
-        return { available: null, registration_status: 'not_found', rdap_coverage: true };
-      }
-      throw err;
+      if (!isDomainNotFound(err)) throw err;
+      return {
+        available: null,
+        registration_status: 'not_found',
+        rdap_coverage: true,
+        rdap_route: err.data.rdap_route,
+      };
     }
   }
 
   /** Look up an IP address or CIDR via RIR RDAP */
-  async lookupIp(ip: string, ctx: Context): Promise<NormalizedIpNetwork> {
+  async lookupIp(ip: string, ctx: Context, includeContacts = false): Promise<NormalizedIpNetwork> {
     const parsed = validateIp(ip);
     if (!parsed.valid) {
       throw validationError(`"${ip}" is not a valid IPv4, IPv6, or CIDR address.`, {
@@ -665,37 +684,19 @@ export class RdapService {
       });
     }
 
-    const config = getServerConfig();
     // IPv6 addresses contain colons which must NOT be percent-encoded in the RDAP path.
     // encodeURIComponent would produce 2001%3A4860%3A... which RDAP servers reject.
     const url = `${rdapServer}/ip/${base}`;
 
     try {
-      const { raw, responseUrl } = await withRetry(
-        async () => {
-          const response = await fetchWithTimeout(url, config.rdapTimeoutMs, ctx, {
-            headers: { Accept: 'application/rdap+json, application/json' },
-            signal: ctx.signal,
-            expectedStatuses: [404],
-          });
-          return { raw: await response.json(), responseUrl: response.url };
-        },
-        {
-          operation: 'rdap.lookupIp',
-          context: ctx,
-          maxRetries: config.rdapMaxRetries,
-          baseDelayMs: 1000,
-          signal: ctx.signal,
-          // 404 is NOT transient — no netblock record exists; don't retry
-          isTransient: (err: unknown) => !isRdapNotFound(err),
-        },
-      );
+      const { raw, responseUrl } = await fetchRdap(url, 'rdap.lookupIp', ctx);
 
       return normalizeIpNetwork(
         rirResponseObject(raw) as RdapIpNetworkRaw,
         ip,
         parsed,
         responseUrl,
+        includeContacts,
       );
     } catch (err) {
       // RDAP 404 on an IP lookup means no netblock record exists upstream
@@ -710,7 +711,7 @@ export class RdapService {
   }
 
   /** Look up an ASN via RIR RDAP */
-  async lookupAsn(asn: string, ctx: Context): Promise<NormalizedAsn> {
+  async lookupAsn(asn: string, ctx: Context, includeContacts = false): Promise<NormalizedAsn> {
     const token = asn.trim();
     const match = /^(?:AS\s*)?\+?(\d+)$/i.exec(token);
     const asnNum = match ? Number(match[1]) : NaN;
@@ -723,6 +724,13 @@ export class RdapService {
       );
     }
 
+    const purpose = reservation(asnNum);
+    if (purpose)
+      throw validationError(`IANA reserves AS${asnNum} for ${purpose}.`, {
+        reason: 'reserved_asn',
+        retryable: false,
+        ...ctx.recoveryFor('reserved_asn'),
+      });
     const rdapServer = await this.findAsnRdapServer(asnNum, ctx);
     if (!rdapServer) {
       throw notFound(`ASN ${asnNum} not found in any RIR RDAP server.`, {
@@ -731,31 +739,17 @@ export class RdapService {
       });
     }
 
-    const config = getServerConfig();
     const url = `${rdapServer}/autnum/${asnNum}`;
 
     try {
-      const { raw, responseUrl } = await withRetry(
-        async () => {
-          const response = await fetchWithTimeout(url, config.rdapTimeoutMs, ctx, {
-            headers: { Accept: 'application/rdap+json, application/json' },
-            signal: ctx.signal,
-            expectedStatuses: [404],
-          });
-          return { raw: await response.json(), responseUrl: response.url };
-        },
-        {
-          operation: 'rdap.lookupAsn',
-          context: ctx,
-          maxRetries: config.rdapMaxRetries,
-          baseDelayMs: 1000,
-          signal: ctx.signal,
-          // 404 is NOT transient — the ASN is not registered; don't retry
-          isTransient: (err: unknown) => !isRdapNotFound(err),
-        },
-      );
+      const { raw, responseUrl } = await fetchRdap(url, 'rdap.lookupAsn', ctx);
 
-      return normalizeAutnum(rirResponseObject(raw) as RdapAutnumRaw, `AS${asnNum}`, responseUrl);
+      return normalizeAutnum(
+        rirResponseObject(raw) as RdapAutnumRaw,
+        `AS${asnNum}`,
+        responseUrl,
+        includeContacts,
+      );
     } catch (err) {
       // RDAP 404 on an ASN lookup means the ASN is not registered upstream
       if (isRdapNotFound(err)) {

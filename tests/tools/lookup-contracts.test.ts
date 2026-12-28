@@ -118,7 +118,8 @@ describe('domain IDNA wiring (#40)', () => {
           return queryName ? [queryName] : [];
         });
         expect(names.length).toBeGreaterThan(0);
-        expect(new Set(names)).toEqual(new Set([ascii]));
+        const expected = definition === whoisGetDossier ? [ascii, `_dmarc.${ascii}`] : [ascii];
+        expect(new Set(names)).toEqual(new Set(expected));
       }
     },
   );
@@ -140,7 +141,7 @@ describe('domain IDNA wiring (#40)', () => {
 describe('lookup characterization', () => {
   it('offers DNS evidence for absent RDAP coverage (#37)', async () => {
     http = upstream({ coverage: false });
-    const result = await runToolContract(whoisLookupDomain, { domain: 'example.de' });
+    const result = await runToolContract(whoisLookupDomain, { domain: 'example.jp' });
     const hint =
       'Use whois_get_dns for DNS evidence or whois_get_dossier for DNS with registration marked unknown. DNS answers cannot establish registration status.';
     expect(result.structuredContent).toMatchObject({
@@ -150,7 +151,11 @@ describe('lookup characterization', () => {
       },
     });
     expect(textOf(result)).toContain(hint);
-    expect(http.calls).toHaveLength(1);
+    expect(http.calls.map(({ request }) => new URL(request.url).pathname).sort()).toEqual([
+      '/TLD/tlds-alpha-by-domain.txt',
+      '/TLD/tlds-alpha-by-domain.txt.md5',
+      '/rdap/dns.json',
+    ]);
   });
   it('suggests querying the ICANN parent after an exact miss without querying it (#35)', async () => {
     http = upstream({ rdap: () => new Response(null, { status: 404 }) });
@@ -250,7 +255,7 @@ describe('lookup characterization', () => {
       rdap_coverage: false,
     });
     expect(textOf(result)).toContain('Unknown');
-    expect(http.calls).toHaveLength(1);
+    expect(http.calls).toHaveLength(3);
   });
 
   it.each(['ip', 'asn'] as const)('preserves %s 404 recovery and never retries', async (kind) => {
@@ -306,13 +311,22 @@ describe('ASN regression #5', () => {
     [' AS15169 ', 'AS15169'],
     ['\tas +0015169\n', 'AS15169'],
     ['1', 'AS1'],
-    ['4294967295', 'AS4294967295'],
+    ['4199999999', 'AS4199999999'],
   ])('accepts complete in-range token %j', async (asn, normalized) => {
     http = upstream();
     const result = await runToolContract(whoisLookupAsn, { asn });
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({ asn: normalized });
     expect(textOf(result)).toContain(normalized);
+  });
+  it('recognizes the maximum ASN as syntactically valid but reserved (#63)', async () => {
+    http = upstream();
+    const result = await runToolContract(whoisLookupAsn, { asn: '4294967295' });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'reserved_asn', retryable: false } },
+    });
+    expect(textOf(result)).toContain('4294967295');
+    expect(http.calls).toHaveLength(0);
   });
   it('rejects a boolean without fetching', async () => {
     http = upstream();
@@ -327,19 +341,30 @@ describe('ASN regression #5', () => {
 
 describe('IP regression #6', () => {
   it.each([
+    ['8.8.8.8/24\n', '8.8.8.8/24'],
+    ['8.8.8.8/24\r', '8.8.8.8/24'],
+    [' 8.8.8.8', '8.8.8.8'],
+    ['8.8.8.8 ', '8.8.8.8'],
+  ] as const)('repairs padding on %j only at the framework boundary', async (ip, canonical) => {
+    http = upstream();
+    expect(validateIp(ip).valid).toBe(false);
+    expect(whoisLookupIp.input.safeParse({ ip }).success).toBe(false);
+    const result = await runToolContract(whoisLookupIp, { ip });
+    expect(result.structuredContent).toMatchObject({ ip: canonical });
+    expect(textOf(result)).toContain(canonical);
+    expect(http.calls[1]?.request.url).toBe('https://rdap.test/ip/8.8.8.8');
+  });
+
+  it.each([
     '8.8.8.8/24/garbage',
     '8.8.8.8/24garbage',
     '8.8.8.8/24.5',
     '8.8.8.8/+24',
     '8.8.8.8/ 24',
-    '8.8.8.8/24\n',
-    '8.8.8.8/24\r',
     '8.8.8.8/',
     '8.8.8.8/33',
     '8.8.8.8/-1',
     '8.8.8.8//',
-    ' 8.8.8.8',
-    '8.8.8.8 ',
     '08.8.8.8',
     '256.1.1.1',
     '2001:::1',

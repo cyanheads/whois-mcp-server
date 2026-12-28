@@ -64,9 +64,22 @@ export interface NormalizedDnsRecord {
   type: DnsRecordType;
 }
 
+/** No resolver is attributed when a derived owner cannot be queried. */
+export interface FailedDnsQuery {
+  extended_errors?: ExtendedDnsError[];
+  message: string;
+  name: string;
+  resolver: DnsResolver | null;
+  retryable: boolean;
+  status?: number;
+  truncated?: boolean;
+  type: DnsRecordType;
+}
+
 /** Result of a multi-type DNS lookup */
 export interface DnsLookupResult {
   domain: string;
+  failed_queries?: FailedDnsQuery[];
   nxdomain: boolean;
   query_sources: DnsQuerySource[];
   records: NormalizedDnsRecord[];

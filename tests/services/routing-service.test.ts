@@ -106,3 +106,52 @@ describe('routing HTTP exchange', () => {
     },
   );
 });
+
+describe('RIPEstat announced-prefixes exchange', () => {
+  it.each([429, 503])('keeps HTTP %i distinct from an empty result', async (status) => {
+    http = upstream({ routing: () => new Response(null, { status }) });
+    expect(
+      await new RoutingService().announced.page('AS73', 0, 100, createMockContext()),
+    ).toMatchObject({ status: 'failed', total: null, source_error: expect.any(String) });
+    expect(http.calls).toHaveLength(1);
+  });
+  it.each(['timeout', 'cancel'])('ends a stalled body on %s', async (reason) => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const started = Promise.withResolvers<AbortSignal>();
+    http = upstream({
+      routing: (req) =>
+        new Response(
+          new ReadableStream({
+            start(stream) {
+              started.resolve(req.signal);
+              req.signal.addEventListener('abort', () => stream.error(req.signal.reason), {
+                once: true,
+              });
+            },
+          }),
+        ),
+    });
+    const pending = new RoutingService().announced.page(
+      'AS73',
+      0,
+      100,
+      createMockContext({ signal: controller.signal }),
+    );
+    const signal = await started.promise;
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(signal.aborted).toBe(false);
+    if (reason === 'timeout') {
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await pending).toMatchObject({
+        status: 'failed',
+        total: null,
+        source_error: expect.stringMatching(/timed out/),
+      });
+    } else {
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    }
+    expect(signal.aborted).toBe(true);
+  });
+});

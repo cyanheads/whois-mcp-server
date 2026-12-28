@@ -17,12 +17,7 @@ import { literal } from './_literal.js';
 export const whoisLookupDomain = tool('whois_lookup_domain', {
   title: 'Domain Registration Lookup',
   description:
-    "Look up a domain's registration record — registrar and its abuse contacts, created/expiry dates, nameservers, EPP status codes, " +
-    'provider DNSSEC evidence, and public registrant organization independently of contact redaction. Uses IANA bootstrap to select ' +
-    'the correct per-TLD RDAP server, returning one normalized shape regardless of TLD. When the TLD has no RDAP ' +
-    'coverage, throws rdap_no_coverage. A missing registry object throws domain_not_found; ' +
-    'whois_check_availability returns record status without an eligibility guarantee. include_registrar opts into one ' +
-    'bounded registrar referral with separate contact detail; registry fields remain authoritative.',
+    'Look up a domain registration in a common format across registries. Includes the registrar and its abuse contacts, creation, expiry and transfer dates, nameservers, EPP status and registry DNSSEC evidence. Public registrant organization, country and region may coexist with contact redaction. Uses IANA routes first, then verified registry services. Confirmed root absence raises tld_not_found. Other route gaps raise rdap_no_coverage. A missing record raises domain_not_found. Use whois_check_availability for record status without an eligibility guarantee. Set include_registrar for one bounded referral. Its details stay separate and registry fields remain authoritative.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -73,6 +68,24 @@ export const whoisLookupDomain = tool('whois_lookup_domain', {
       .describe('Registrar contact detail only when include_registrar is true.'),
     domain: z.string().describe('Lowercase ASCII domain queried.'),
     unicode_domain: unicodeDomainOutput,
+    rdap_route: z
+      .enum(['iana', 'registry'])
+      .optional()
+      .describe('Route from the IANA bootstrap or the registry directory.'),
+    transfer_date: z
+      .string()
+      .optional()
+      .describe(
+        'Latest registry transfer timestamp for the registration subject. Absence proves nothing about prior transfers.',
+      ),
+    registrant_country: z
+      .string()
+      .optional()
+      .describe('Public registrant country code from the registry address.'),
+    registrant_region: z
+      .string()
+      .optional()
+      .describe('Public registrant region from the registry address.'),
     rdap_coverage: z
       .boolean()
       .describe(
@@ -128,6 +141,20 @@ export const whoisLookupDomain = tool('whois_lookup_domain', {
 
   errors: [
     {
+      reason: 'registry_rate_limited',
+      code: JsonRpcErrorCode.RateLimited,
+      when: 'The registry refused the request because its query limit was exceeded.',
+      recovery: 'Wait before querying this registry again.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'tld_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The TLD is absent from the public DNS root.',
+      recovery: 'Check the TLD spelling and query a name under a listed TLD.',
+      retryable: false,
+    },
+    {
       reason: 'rdap_invalid_domain_response',
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'The primary RDAP response is not a matching successful domain object.',
@@ -138,7 +165,7 @@ export const whoisLookupDomain = tool('whois_lookup_domain', {
     {
       reason: 'rdap_no_coverage',
       code: JsonRpcErrorCode.NotFound,
-      when: 'TLD has no RDAP server in the IANA bootstrap — cannot perform lookup.',
+      when: 'Neither the IANA bootstrap nor the registry directory has a route.',
       recovery:
         'This TLD has no RDAP coverage. Use whois_get_dns for DNS evidence or whois_get_dossier for DNS with registration marked unknown. DNS answers cannot establish registration status.',
     },
@@ -163,27 +190,36 @@ export const whoisLookupDomain = tool('whois_lookup_domain', {
       // Re-throw domain_not_found with recovery hint from the typed contract
       if (isDomainNotFound(err)) {
         const parent = icannRegistrableParent(domain);
-        throw ctx.fail('domain_not_found', err.message, {
-          domain,
-          ...(parent
-            ? {
-                registrable_parent: parent,
-                recovery: {
-                  hint: `Query "${parent}" with whois_lookup_domain to check its registration record.`,
-                },
-              }
-            : ctx.recoveryFor('domain_not_found')),
-        });
+        const route = err.data.rdap_route;
+        throw ctx.fail(
+          'domain_not_found',
+          route ? `${err.message} RDAP route: ${route}.` : err.message,
+          {
+            rdap_route: route,
+            domain,
+            ...(parent
+              ? {
+                  registrable_parent: parent,
+                  recovery: {
+                    hint: `Query "${parent}" with whois_lookup_domain to check its registration record.`,
+                  },
+                }
+              : ctx.recoveryFor('domain_not_found')),
+          },
+        );
       }
       throw err;
     }
 
     if (!record.rdap_coverage) {
-      throw ctx.fail(
-        'rdap_no_coverage',
-        `No RDAP server found for the TLD of "${normalized.domain}".`,
-        { domain: normalized.domain },
-      );
+      if (record.tld_missing) throw ctx.fail('tld_not_found', record.coverage_note, { domain });
+      const recovery = ctx.recoveryFor('rdap_no_coverage');
+      throw ctx.fail('rdap_no_coverage', `No RDAP server found for the TLD of "${domain}".`, {
+        domain,
+        ...(record.coverage_note && {
+          recovery: { hint: `${recovery.recovery.hint} ${literal(record.coverage_note)}` },
+        }),
+      });
     }
 
     return { ...record, ...normalized, domain };
@@ -201,6 +237,12 @@ export const whoisLookupDomain = tool('whois_lookup_domain', {
     }
 
     lines.push(`**RDAP Coverage:** Yes`);
+    if (result.rdap_route) lines.push(`**RDAP Route:** ${result.rdap_route}`);
+    if (result.transfer_date) lines.push(`**Registry Transfer:** ${literal(result.transfer_date)}`);
+    if (result.registrant_country)
+      lines.push(`**Registry Registrant Country:** ${literal(result.registrant_country)}`);
+    if (result.registrant_region)
+      lines.push(`**Registry Registrant Region:** ${literal(result.registrant_region)}`);
     if (result.registrar)
       lines.push(
         `**Registrar:** ${literal(result.registrar)}${result.registrar_iana_id ? ` (IANA #${literal(result.registrar_iana_id)})` : ''}`,

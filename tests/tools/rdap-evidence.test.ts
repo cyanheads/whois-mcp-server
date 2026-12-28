@@ -134,7 +134,7 @@ describe('registrar evidence', () => {
       expect(textOf(result)).not.toContain(email);
       expect(textOf(result)).not.toContain(phone);
     }
-    expect(http.calls).toHaveLength(7);
+    expect(http.calls).toHaveLength(8);
   });
   it.each([
     ['信箱+abuse@bücher.example', 'tel:+49.1234;ext=12-34;route=local%20line'],
@@ -186,7 +186,12 @@ describe('registrar evidence', () => {
     expect(textOf(result)).toContain('abuse_desk@example.com');
     expect(textOf(result)).toContain('tel:+1.2086851750');
     expect(result.structuredContent).not.toHaveProperty('registrar_detail');
-    expect(result.structuredContent).not.toHaveProperty('registrant_country');
+    expect(result.structuredContent).toMatchObject({
+      registrant_country: 'GB',
+      registrant_region: 'London',
+    });
+    expect(textOf(result)).toContain('Registry Registrant Country:** GB');
+    expect(textOf(result)).toContain('Registry Registrant Region:** London');
     expect(http.calls).toHaveLength(2);
   });
 
@@ -266,7 +271,10 @@ describe('registrar evidence', () => {
       });
       expect(result.structuredContent).toHaveProperty('registrar_abuse_email', 'desk@example.com');
       expect(result.structuredContent).not.toHaveProperty('registrar_abuse_phone');
-      expect(result.structuredContent).not.toHaveProperty('registrant_region');
+      expect(result.structuredContent).toMatchObject({
+        registrant_country: 'GB',
+        registrant_region: 'London',
+      });
       const text = textOf(result);
       for (const value of Object.values(expected)) expect(text).toContain(value);
       expect(text).not.toContain('Paris');

@@ -8,6 +8,7 @@ import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { fetchWithTimeout } from '@cyanheads/mcp-ts-core/utils';
 import { validateIp } from '@/services/rdap/rdap-service.js';
+import { AnnouncedPrefixes } from './announced-prefixes.js';
 
 const ENDPOINT = 'https://stat.ripe.net/data/network-info/data.json';
 const SNAPSHOT_BASIS =
@@ -40,6 +41,8 @@ export interface RoutingDetail {
 
 /** Single-attempt RIPEstat client with one deadline covering fetch and body parsing. */
 export class RoutingService {
+  readonly announced = new AnnouncedPrefixes();
+
   async lookup(base: string, ctx: Context): Promise<RoutingDetail> {
     ctx.signal.throwIfAborted();
     const controller = new AbortController();

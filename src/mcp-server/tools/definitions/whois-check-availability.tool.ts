@@ -12,10 +12,7 @@ import { literal } from './_literal.js';
 export const whoisCheckAvailability = tool('whois_check_availability', {
   title: 'Domain Registration Status',
   description:
-    'Check RDAP registry record status: registered, not_found, or unknown when coverage is absent. ' +
-    'available is false for a found record and null otherwise; a registry miss never guarantees registration eligibility. ' +
-    'Known ICANN subdomains are rejected with their registrable parent; private suffixes are not registration boundaries. ' +
-    'For the full record use whois_lookup_domain.',
+    'Check RDAP record presence. A found record stays registered (available false), even in redemption period, when restoration is possible. Pending delete alone indicates impending removal, but check for accompanying redemption period or pending restore. A missing record (not_found) or missing coverage (unknown) leaves availability null. No drop date or registration eligibility is guaranteed. Known ICANN subdomains are rejected with their registrable parent. Private suffixes are not registration boundaries. Use whois_lookup_domain for the full record.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -25,6 +22,18 @@ export const whoisCheckAvailability = tool('whois_check_availability', {
   output: z.object({
     domain: z.string().describe('Lowercase ASCII domain checked.'),
     unicode_domain: unicodeDomainOutput,
+    rdap_route: z
+      .enum(['iana', 'registry'])
+      .optional()
+      .describe('Route from the IANA bootstrap or the registry directory.'),
+    coverage_note: z
+      .string()
+      .optional()
+      .describe('IANA root or operator evidence when no RDAP route is known.'),
+    status: z
+      .array(z.string())
+      .optional()
+      .describe('Registry status codes in provider order when published for a found record.'),
     registration_status: z
       .enum(['registered', 'not_found', 'unknown'])
       .describe(
@@ -42,6 +51,13 @@ export const whoisCheckAvailability = tool('whois_check_availability', {
   }),
 
   errors: [
+    {
+      reason: 'registry_rate_limited',
+      code: JsonRpcErrorCode.RateLimited,
+      when: 'The registry refused the request because its query limit was exceeded.',
+      recovery: 'Wait before querying this registry again.',
+      thrownBy: 'service',
+    },
     {
       reason: 'rdap_invalid_domain_response',
       code: JsonRpcErrorCode.ServiceUnavailable,
@@ -75,8 +91,15 @@ export const whoisCheckAvailability = tool('whois_check_availability', {
       registration_status: result.registration_status,
       rdap_coverage: registered ? true : result.rdap_coverage,
       ...(registered
-        ? { registrar: result.record.registrar, expiry_date: result.record.expiry_date }
-        : {}),
+        ? {
+            registrar: result.record.registrar,
+            expiry_date: result.record.expiry_date,
+            rdap_route: result.record.rdap_route,
+            ...(result.record.status.length && { status: result.record.status }),
+          }
+        : result.registration_status === 'not_found'
+          ? { rdap_route: result.rdap_route }
+          : result.coverage_note && { coverage_note: result.coverage_note }),
     };
   },
 
@@ -91,6 +114,9 @@ export const whoisCheckAvailability = tool('whois_check_availability', {
     );
     lines.push(`**RDAP Coverage:** ${result.rdap_coverage ? 'Yes' : 'No'}`);
 
+    if (result.rdap_route) lines.push(`**RDAP Route:** ${result.rdap_route}`);
+    if (result.coverage_note) lines.push(`**Coverage Note:** ${literal(result.coverage_note)}`);
+    if (result.status) lines.push(`**Status:** ${result.status.map(literal).join(', ')}`);
     if (result.registrar) lines.push(`**Registrar:** ${literal(result.registrar)}`);
     if (result.expiry_date) lines.push(`**Expires:** ${literal(result.expiry_date)}`);
 

@@ -31,7 +31,11 @@ export function upstream(
         Response.json({ status: 'ok', data: { prefix: '8.8.8.0/24', asns: ['15169'] } }),
     },
     {
-      match: (request) => new URL(request.url).origin === 'https://data.iana.org',
+      match: (request) => request.url.startsWith('https://data.iana.org/TLD/'),
+      respond: () => new Response(null, { status: 503 }),
+    },
+    {
+      match: (request) => request.url.startsWith('https://data.iana.org/rdap/'),
       respond: (request) => {
         const path = new URL(request.url).pathname;
         const ranges = path.endsWith('dns.json')

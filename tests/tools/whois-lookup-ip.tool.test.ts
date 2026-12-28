@@ -3,10 +3,11 @@
  * @module tests/tools/whois-lookup-ip.tool.test
  */
 
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { whoisLookupIp } from '@/mcp-server/tools/definitions/whois-lookup-ip.tool.js';
 import type { NormalizedIpNetwork } from '@/services/rdap/types.js';
+import { textOf } from '../helpers/upstream.js';
 
 // --- service mocks ----------------------------------------------------------
 
@@ -144,6 +145,21 @@ describe('whoisLookupIp', () => {
     expect(result.org_name).toBeUndefined();
     expect(result.cidr).toBeUndefined();
     expect(result.ptr).toBeNull();
+  });
+
+  it.each([
+    { cidrs: [], lines: [] },
+    { cidrs: ['8.8.8.0/24'], lines: ['**CIDR:** 8.8.8.0/24'] },
+    { cidrs: ['8.8.8.128/25', '8.8.8.0/25'], lines: ['**CIDRs:** 8.8.8.128/25, 8.8.8.0/25'] },
+  ])('renders each allocation component once for $cidrs', async ({ cidrs, lines }) => {
+    const cidr = cidrs.length === 1 ? cidrs[0] : undefined;
+    rdap.lookupIp.mockResolvedValue({ ...ipRecord, cidr, cidrs });
+    doh.ptrLookup.mockResolvedValue({ ptr: null, ptr_status: 'not_found' });
+    const result = await runToolContract(whoisLookupIp, { ip: '8.8.8.8' });
+    expect(result.structuredContent).toMatchObject({ cidrs });
+    expect(whoisLookupIp.output.parse(result.structuredContent).cidr).toBe(cidr);
+    const text = textOf(result).split('\n');
+    expect(text.filter((line) => line.includes('CIDR'))).toEqual(lines);
   });
 
   it('formats IP result with all key fields', () => {

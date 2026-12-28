@@ -21,6 +21,7 @@ export interface RdapEntity {
   }>;
   remarks?: Array<{ title?: string; description?: string[] }>;
   roles?: string[];
+  status?: string[];
   vcardArray?: ['vcard', VCard];
 }
 
@@ -80,6 +81,7 @@ export interface RdapIpNetworkRaw {
   name?: string;
   objectClassName?: string;
   parentHandle?: string;
+  remarks?: RdapEntity['remarks'];
   startAddress?: string;
   type?: string;
 }
@@ -94,23 +96,19 @@ export interface RdapAutnumRaw {
   links?: RdapLink[];
   name?: string;
   objectClassName?: string;
+  remarks?: RdapEntity['remarks'];
   startAutnum?: number;
   type?: string;
 }
 
-// ─── IANA Bootstrap types ─────────────────────────────────────────────────────
-
-/** IANA Bootstrap JSON format */
-export interface IanaBootstrap {
-  publication: string;
-  services: Array<[string[], string[]]>;
-  version: string;
-}
-
 // ─── Normalized output types ──────────────────────────────────────────────────
+
+/** Which directory selected the registry server. */
+export type RdapRoute = 'iana' | 'registry';
 
 /** Normalized domain registration record */
 export interface NormalizedDomain {
+  coverage_note?: string;
   created_date?: string;
   dnssec_signed: boolean | null;
   domain: string;
@@ -119,8 +117,11 @@ export interface NormalizedDomain {
   nameservers: string[];
   rdap_coverage: boolean;
   rdap_last_updated?: string;
+  rdap_route?: RdapRoute;
+  registrant_country?: string;
   registrant_org?: string;
   registrant_redacted: boolean | null;
+  registrant_region?: string;
   registrar?: string;
   registrar_abuse_email?: string;
   registrar_abuse_phone?: string;
@@ -135,12 +136,38 @@ export interface NormalizedDomain {
   };
   registrar_iana_id?: string;
   status: string[];
+  tld_missing?: true;
+  transfer_date?: string;
   updated_date?: string;
 }
 
-/** Normalized IP network record */
-export interface NormalizedIpNetwork {
+/** Registry validation applies to a POC at ARIN, or one specific address at APNIC. */
+export interface RirContact {
+  email_statuses?: Array<{ email: string; status: 'validated' | 'invalid'; note: string }>;
+  emails: string[];
+  handle?: string;
+  kind?: string;
+  name?: string;
+  note?: string;
+  phones: string[];
+  roles: string[];
+  status?: 'validated' | 'unvalidated' | 'invalid';
+}
+
+/** Optional evidence supplied with an IP or autonomous system registration. */
+export interface RirEvidence {
   abuse_email?: string;
+  abuse_email_status?: RirContact['status'];
+  abuse_note?: string;
+  contacts?: RirContact[];
+  contacts_hint?: string;
+  description?: string;
+  org_address?: string;
+  org_name?: string;
+}
+
+/** Normalized IP network record */
+export interface NormalizedIpNetwork extends RirEvidence {
   cidr?: string;
   cidrs: string[];
   country?: string;
@@ -151,7 +178,6 @@ export interface NormalizedIpNetwork {
   ip_version?: string;
   last_changed?: string;
   name?: string;
-  org_name?: string;
   /** Reverse DNS hostname, null when PTR lookup fails or returns nothing. */
   ptr: string | null;
   ptr_source_error?: string;
@@ -164,15 +190,13 @@ export interface NormalizedIpNetwork {
 }
 
 /** Normalized ASN record */
-export interface NormalizedAsn {
-  abuse_email?: string;
+export interface NormalizedAsn extends RirEvidence {
   asn: string;
   country?: string;
   end_autnum?: number;
   handle?: string;
   last_changed?: string;
   name?: string;
-  org_name?: string;
   registration_date?: string;
   rir?: string;
   start_autnum?: number;

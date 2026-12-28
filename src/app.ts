@@ -40,7 +40,7 @@ export const appOptions = {
   prompts: [],
   skills: 'skills',
   instructions:
-    'Keyless RDAP and DNS-over-HTTPS lookups. Use whois_lookup_domain for an exact registry record or whois_get_dossier for registration and DNS together. A dossier may use a parent for registration. DNS queries use the supplied name, but answers and provider hints can belong to alias targets. Check record_owners. RDAP record absence does not establish eligibility. Missing coverage, failed sources, and absent DNSSEC or privacy evidence leave those findings unknown. For routing, opt in on whois_lookup_ip and pass returned origin ASNs to whois_lookup_asn. Attribute RIS observations separately from registry allocation.',
+    'Keyless RDAP and DNS-over-HTTPS lookups. Use whois_lookup_domain for an exact registry record or whois_get_dossier for registration, DNS and DMARC. Registration and DMARC can fall back independently to the registrable parent. Check registration_domain and dmarc_domain. Base DNS queries use the supplied name, but answers and provider hints can belong to alias targets. Check record_owners and individual query failures. A missing RDAP record never establishes eligibility. Missing coverage, failed sources and absent DNSSEC or privacy evidence leave those findings unknown. For routing, opt in on whois_lookup_ip and pass observed origin ASNs to whois_lookup_asn for registration and optional announced prefixes. Attribute RIS observations separately from registry allocation.',
   setup(core) {
     getServerConfig();
     initRdapService(core.config, core.storage);

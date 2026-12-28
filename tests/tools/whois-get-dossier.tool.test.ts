@@ -19,9 +19,10 @@ vi.mock('@/services/rdap/rdap-service.js', async (importOriginal) => {
   return { ...actual, getRdapService: () => mockService, __mockService: mockService };
 });
 
-vi.mock('@/services/doh/doh-service.js', () => {
+vi.mock('@/services/doh/doh-service.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/services/doh/doh-service.js')>();
   const mockService = { lookup: vi.fn() };
-  return { getDohService: () => mockService, __mockService: mockService };
+  return { ...actual, getDohService: () => mockService, __mockService: mockService };
 });
 
 async function getRdapMock() {
@@ -140,7 +141,9 @@ describe('whoisGetDossier', () => {
   // CRITICAL: single RDAP leg failure → partial result, NOT a thrown error
   it('surfaces dns_source_error and empty DNS fields when DNS leg fails', async () => {
     rdap.lookupDomain.mockResolvedValue(rdapRecord);
-    doh.lookup.mockRejectedValue(new Error('DoH unreachable'));
+    doh.lookup
+      .mockRejectedValueOnce(new Error('DoH unreachable'))
+      .mockResolvedValue(nxdomainDnsResult);
     const ctx = createMockContext({ errors: whoisGetDossier.errors });
     const input = whoisGetDossier.input.parse({ domain: 'github.com' });
     const result = await whoisGetDossier.handler(input, ctx);
@@ -157,7 +160,7 @@ describe('whoisGetDossier', () => {
   // CRITICAL: both legs fail → throws both_legs_failed (ServiceUnavailable)
   it('throws both_legs_failed when both RDAP and DNS legs fail', async () => {
     rdap.lookupDomain.mockRejectedValue(new Error('RDAP down'));
-    doh.lookup.mockRejectedValue(new Error('DNS down'));
+    doh.lookup.mockRejectedValueOnce(new Error('DNS down')).mockResolvedValue(nxdomainDnsResult);
     const ctx = createMockContext({ errors: whoisGetDossier.errors });
     const input = whoisGetDossier.input.parse({ domain: 'github.com' });
     await expect(whoisGetDossier.handler(input, ctx)).rejects.toMatchObject({
@@ -225,7 +228,7 @@ describe('whoisGetDossier', () => {
       domain: 'missing.com',
     });
     rdap.lookupDomain.mockRejectedValue(notFoundErr);
-    doh.lookup.mockRejectedValue(new Error('DNS down'));
+    doh.lookup.mockRejectedValueOnce(new Error('DNS down')).mockResolvedValue(nxdomainDnsResult);
     const ctx = createMockContext({ errors: whoisGetDossier.errors });
     const input = whoisGetDossier.input.parse({ domain: 'missing.com' });
 

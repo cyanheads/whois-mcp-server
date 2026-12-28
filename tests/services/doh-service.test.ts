@@ -3,7 +3,11 @@
  * @module tests/services/doh-service.test
  */
 
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createFetchMock,
+  createMockContext,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getServerConfig } from '@/config/server-config.js';
 import { whoisGetDns } from '@/mcp-server/tools/definitions/whois-get-dns.tool.js';
@@ -275,9 +279,14 @@ describe('DoH characterization', () => {
         }),
     });
     const result = await runToolContract(whoisGetDns, { domain: 'example.com', types: ['TXT'] });
-    const literals = [...textOf(result).matchAll(/^(`{3,})\n([\s\S]*?)\n\1$/gm)].map(
-      (match) => match[2],
-    );
+    const literals = [
+      ...textOf(result).matchAll(/values: (\d+)\n(`{3,})\n([\s\S]*?)\n\2$/gm),
+    ].flatMap(([, size, , body]) => {
+      const records = size === '1' ? [body] : body?.split('\n');
+      expect(records).toHaveLength(Number(size));
+      return records;
+    });
+    expect(textOf(result).match(/values: \d+/g)).toEqual(['values: 2', 'values: 1', 'values: 2']);
     expect(literals).toEqual(values);
     expect(result.structuredContent).toMatchObject({ records: values.map((data) => ({ data })) });
     expect(textOf(result)).toContain('TTL: 60s');
@@ -979,6 +988,87 @@ describe('DoH envelope controls', () => {
 });
 
 describe('DNS failure selection (#43)', () => {
+  it.each([403, 408, 425, 503, 504])(
+    'keeps HTTP %i distinct from a DNS timeout (#55)',
+    async (status) => {
+      vi.useFakeTimers();
+      http = upstream({ dns: () => new Response(null, { status }) });
+      const pending = runToolContract(whoisGetDns, { domain: 'example.com', types: ['A'] });
+      await vi.runAllTimersAsync();
+      const result = await pending;
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { status, errorSource: 'FetchHttpError' } },
+      });
+      expect(result.structuredContent).not.toHaveProperty(
+        'error.data.reason',
+        'dns_response_failed',
+      );
+      expect(textOf(result)).toContain(String(status));
+      expect(textOf(result)).not.toContain('Retry the timed out DNS query');
+      if (status === 425) {
+        expect(result.structuredContent).toHaveProperty(
+          'error.data.recovery.hint',
+          expect.stringContaining('Too Early'),
+        );
+        expect(textOf(result)).not.toContain('did not answer in time');
+      } else expect(textOf(result)).not.toContain('Too Early');
+    },
+  );
+
+  it.each([false, true])(
+    'keeps timeout identity with partial success %s (#55)',
+    async (partial) => {
+      vi.useFakeTimers();
+      http = upstream();
+      const mock = createFetchMock([
+        {
+          match: () => true,
+          respond: (request) =>
+            new URL(request.url).searchParams.get('type') === 'A'
+              ? Response.json({ Status: 0 })
+              : new Promise<Response>((_, reject) =>
+                  request.signal.addEventListener('abort', () => reject(request.signal.reason), {
+                    once: true,
+                  }),
+                ),
+        },
+      ]);
+      mock.install();
+      try {
+        const pending = runToolContract(whoisGetDns, {
+          domain: 'example.com',
+          types: partial ? ['A', 'HTTPS'] : ['HTTPS'],
+        });
+        await vi.runAllTimersAsync();
+        const result = await pending;
+        expect(mock.calls).toHaveLength(partial ? 7 : 6);
+        const failure = { type: 'HTTPS', resolver: 'nextdns', retryable: true };
+        if (partial) {
+          expect(result.structuredContent).toMatchObject({
+            query_sources: [{ type: 'A' }],
+            failed_queries: [failure],
+          });
+          expect(result.structuredContent).not.toHaveProperty('failed_queries.0.status');
+        } else {
+          expect(result.structuredContent).toMatchObject({
+            error: {
+              code: -32004,
+              data: {
+                ...failure,
+                reason: 'dns_response_failed',
+                recovery: { hint: expect.stringContaining('Retry') },
+              },
+            },
+          });
+          expect(result.structuredContent).not.toHaveProperty('error.data.status');
+          expect(textOf(result)).toContain('Recovery:');
+        }
+        expect(textOf(result)).toContain('timed out');
+      } finally {
+        mock.restore();
+      }
+    },
+  );
   it.each([
     ['syntax', () => new Response('{secret-body')],
     ['missing status', () => Response.json({ Reply: 'secret-body' })],
